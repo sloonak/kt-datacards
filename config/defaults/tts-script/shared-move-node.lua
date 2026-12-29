@@ -28,7 +28,8 @@ end
 
 -- ------------------------------------------------------------- terrain ----
 -- What a leg runs into, shared by the Move session and the Sprint / Turn / Leap
--- session (bridge.terrain): newTerrain(ignore) gives one set per session,
+-- session (bridge.terrain): each gets its own helpers, with optional
+-- cast and object providers for the Move preview.
 -- `ignore(obj)` = that session's own objects (the model, this node, its
 -- catcher helper). Terrain is told apart by name / first description line.
 local PATH_LIFTS_IN   = { 0.1, 0.5 }   -- foot-level ray heights (0.5: some Tomb World walls float above the board)
@@ -40,8 +41,23 @@ local PATH_IGNORE_TYPES = { Scripting = true, Surface = true, Hand = true, Card 
 local PATH_IGNORE_TAGS  = { "KTUIMini", "KTUI_ToolActive", "KT24Token", "KT_Objective", "KTMoveCatcher", "KTSprintCatcher", "KTSharedMoveCatcher" }
 local PATH_BOARD_MIN_SIDE = 12  -- Board-type objects this wide are mats/boards, not terrain
 local CLIMB_IGNORE_IN = 0.25    -- rises under this are no climb (and no door crossing)
-local function newTerrain(ignore)
+local function newTerrain(ignore, cast, objects)
+cast, objects = cast or Physics.cast, objects or getAllObjects
 local T = { PATH_LIFTS_IN = PATH_LIFTS_IN }
+
+-- A fresh lookup table for one calculation. Never cache a ray or a route.
+local function oncePerLeg(fn)
+	local key = {}
+	return function(o)
+		if o == nil or not T.facts then return fn(o) end
+		local t = T.facts[key]
+		if not t then t = {}; T.facts[key] = t end
+		local v = t[o]
+		if v == nil then v = fn(o); t[o] = v end
+		return v
+	end
+end
+
 local function toUnits(inches) return inches end
 -- ------------------------------------------------------ terrain on the path --
 -- Whether a ray hit is terrain the base runs into (not an operative, token,
@@ -61,6 +77,7 @@ local function isPathTerrain(obj)
 	end
 	return true
 end
+isPathTerrain = oncePerLeg(isPathTerrain)
 
 -- Whether two hit objects are the same piece (by reference or GUID: separate
 -- Physics.cast calls may hand back different references to one object).
@@ -74,7 +91,7 @@ end
 -- Top of `obj` at (x, z): the first hit on it of a ray straight down from well
 -- above `fromY`. nil if the ray doesn't find it.
 local function topOf(obj, x, z, fromY)
-	local hits = Physics.cast({ origin = { x = x, y = fromY + toUnits(TOP_PROBE_IN), z = z },
+	local hits = cast({ origin = { x = x, y = fromY + toUnits(TOP_PROBE_IN), z = z },
 		direction = { 0, -1, 0 }, type = 1, max_distance = toUnits(TOP_PROBE_IN) * 2 })
 	local best = nil
 	for _, h in ipairs(hits or {}) do
@@ -197,11 +214,12 @@ local function guidKey(obj)
 	local ok, g = pcall(function() return obj.getGUID() end)
 	return (ok and g) or tostring(obj)
 end
+guidKey = oncePerLeg(guidKey)
 
 local function scanOpenings()
 	for k in pairs(openings) do openings[k] = nil end
 	for k in pairs(openingKeys) do openingKeys[k] = nil end
-	for _, obj in ipairs(getAllObjects() or {}) do
+	for _, obj in ipairs(objects() or {}) do
 		if ktOpenAccessPoint(obj, OPENING_NAMES) then
 			local g = openingGeometry(obj)
 			if g then
@@ -223,6 +241,7 @@ local function isInsignificant(obj)
 	local desc = ktPlainText(obj.getDescription())
 	return desc:find("insignificant", 1, true) ~= nil and not desc:find("all other parts", 1, true)
 end
+isInsignificant = oncePerLeg(isInsignificant)
 
 -- Razor wire: moving over it costs +RAZOR_WIRE_COST on top of the climb. Its
 -- name or first description line says "razor wire" / "razorwire".
@@ -233,6 +252,7 @@ local function isRazorWire(obj)
 	end
 	return false
 end
+isRazorWire = oncePerLeg(isRazorWire)
 
 -- Wall terrain (blocks movement): "Wall..." descriptions (wall, wall column, wall
 -- end, pillar), anything described as Wall terrain (closed doors, breachable
@@ -244,6 +264,7 @@ local function isWall(obj)
 	if ktPlainText(obj.getDescription()):find("wall terrain", 1, true) then return true end
 	return nameStarts(obj, WALL_NAMES) or nameStarts(obj, OPENING_NAMES)
 end
+isWall = oncePerLeg(isWall)
 
 -- One corridor line a -> b at foot level. A base walks LEVEL and then climbs or
 -- drops, so the line is cast horizontally at the start height (a rampart on a
@@ -257,7 +278,7 @@ end
 local function lineTerrain(a, b)
 	local pieces, wall = {}, false
 	local function scan(origin, dir, len, forward)
-		local hits = Physics.cast({ origin = origin, direction = dir, type = 1, max_distance = len })
+		local hits = cast({ origin = origin, direction = dir, type = 1, max_distance = len })
 		local hl = math.sqrt(dir.x * dir.x + dir.z * dir.z)
 		local ux, uz = 0, 0
 		if hl > 1e-9 then ux, uz = dir.x / hl, dir.z / hl end
@@ -316,12 +337,13 @@ local function isFloor(obj)
 	local ok, b = pcall(obj.getBoundsNormalized)
 	return ok and b and math.min(b.size.x, b.size.z) >= PATH_BOARD_MIN_SIDE
 end
+isFloor = oncePerLeg(isFloor)
 
 -- What the base would stand on at (x, z) below fromY, and the killzone
 -- floor there: highest terrain / floor hit (at most maxY when given: an upper
 -- floor overhead is not under the base); nil when the ray finds neither.
 local function surface(x, z, fromY, maxY)
-	local hits = Physics.cast({ origin = { x = x, y = fromY, z = z },
+	local hits = cast({ origin = { x = x, y = fromY, z = z },
 		direction = { 0, -1, 0 }, type = 1, max_distance = toUnits(40) })
 	local top, floor = nil, nil
 	for _, h in ipairs(hits or {}) do
@@ -407,7 +429,7 @@ local Doors = (function()
 	function D.scan()
 		D.segs = {}
 		local mx = (Global.getVar("KT_MOVE_DOOR_MIRROR") == false) and 1 or -1
-		for _, obj in ipairs(getAllObjects() or {}) do
+		for _, obj in ipairs(objects() or {}) do
 			if obj.getCustomObject and obj.positionToWorld then
 				local doors = MESH_DOORS[meshKey(obj) or ""]
 				for _, d in ipairs(doors or {}) do
@@ -453,6 +475,24 @@ return T
 end
 
 local function newSession(self, bridge)
+-- The start-of-move scans all read the same list. Release it before the first frame.
+local sceneObjects
+local function moveObjects() return sceneObjects or getAllObjects() end
+
+-- Only the live preview may yield. Keep the same rays and sample spacing as a
+-- click, but spread them across frames. Cap rays too on coarse clocks.
+local Preview = { slice = 0.003, maxRays = 20, nextPoll = 0, nextEdge = 0, nextDraw = 0 }
+local function checkpoint()
+	if Preview.running and os.clock() >= Preview.deadline then coroutine.yield() end
+end
+local function previewCast(params)
+	if Preview.running then
+		if Preview.rays >= Preview.maxRays or os.clock() >= Preview.deadline then coroutine.yield() end
+		Preview.rays = Preview.rays + 1
+	end
+	return Physics.cast(params)
+end
+
 -- ------------------------------------------------------------------ tuning ---
 local MOVE_DEFAULT   = 6        -- fallback Move stat when none can be read (inches)
 local DASH_INCHES    = 3        -- Dash action always starts from this budget (inches)
@@ -608,7 +648,6 @@ local lastLeftClickAt = -1          -- os.clock() of the last accepted left-clic
 -- live preview cache
 local prevRaw      = 0              -- inches of the active leg
 local prevEndPos   = nil            -- Vector end of the active leg
-local prevTerrain  = nil            -- legTerrain() of the active leg
 local dashMode     = false          -- this is a Dash (no climbing allowed)
 local chargeMode   = false          -- this is a Charge (Move + 2", may enter enemy control range)
 local fallbackMode = false          -- a Move that STARTS in enemy control range: a Fall Back
@@ -625,7 +664,6 @@ local followCursor   -- fwd decl; cursor-following number-key button, called fro
 -- readout
 local readoutText = nil
 local lastSig     = nil             -- last draw signature (skip identical frames)
-local ticksSinceDraw = 0            -- draw throttle (see DRAW_EVERY_N_TICKS)
 local hudText     = nil             -- last HUD text sent (skip identical updates)
 local lastAreaKey = nil             -- last area drawn on the helper (see areaLines)
 local lastAreaOnHelper = false      -- whether the area is drawn on the helper
@@ -813,7 +851,7 @@ local function remainingInches() return math.max(0, maxInches() - usedInches) en
 -- cursor moves (tick's signature gate), so the cast rate stays low.
 local function surfaceY(x, z, fallbackY, aimY)
 	local base = (curPos and curPos.y) or self.getPosition().y
-	local hits = Physics.cast({
+	local hits = previewCast({
 		origin       = { x = x, y = base + 25, z = z },
 		direction    = { 0, -1, 0 },
 		type         = 1,   -- ray
@@ -874,7 +912,9 @@ function Ladders.isLadder(o)
 	return hit
 end
 -- The shared terrain helpers (newTerrain, node level), for this session's objects.
-local T = bridge.terrain(function(o) return o == self or o == bridge.host or o == catcherHelper or Ladders.isLadder(o) end)
+local T = bridge.terrain(function(o)
+	return o == self or o == bridge.host or o == catcherHelper or Ladders.isLadder(o)
+end, previewCast, moveObjects)
 local isPathTerrain, topOf, nameStarts, firstLine, toLocalFrame = T.isPathTerrain, T.topOf, T.nameStarts, T.firstLine, T.toLocalFrame
 local openings, openingKeys, guidKey, scanOpenings = T.openings, T.openingKeys, T.guidKey, T.scanOpenings
 local isInsignificant, isRazorWire, isWall, lineTerrain = T.isInsignificant, T.isRazorWire, T.isWall, T.lineTerrain
@@ -929,7 +969,7 @@ local Rules = (function()
 
 	-- The object the point stands on (nil if nothing right under it).
 	function R.standingOn(p)
-		local hits = Physics.cast({ origin = { x = p.x, y = p.y + toUnits(0.3), z = p.z },
+		local hits = previewCast({ origin = { x = p.x, y = p.y + toUnits(0.3), z = p.z },
 			direction = { 0, -1, 0 }, type = 1, max_distance = toUnits(0.6) })
 		local best, under = nil, nil
 		for _, h in ipairs(hits or {}) do
@@ -960,7 +1000,7 @@ local Rules = (function()
 	function R.scanNear(c)
 		R.near = {}
 		local lim = toUnits(40)
-		for _, ob in ipairs(getAllObjects() or {}) do
+		for _, ob in ipairs(moveObjects() or {}) do
 			if isPathTerrain(ob) then
 				local ok, bb = pcall(function() return ob.getBounds() end)
 				if ok and bb and bb.size and bb.center then
@@ -1129,7 +1169,7 @@ do
 	-- Ladders on the table and the features they are against: once per move.
 	function L.scan()
 		L.list, L.byFeature, L.cache = {}, {}, {}
-		local all = getAllObjects() or {}
+		local all = moveObjects() or {}
 		for _, o in ipairs(all) do
 			local r = L.isLadder(o) and rect(o)
 			if r then L.list[#L.list + 1] = r end
@@ -1252,7 +1292,7 @@ local function scanEnemies(pc)
 	local mine, myData = ownerOf(self)
 	if mine == nil and not myNpo and pc and Player[pc] and Player[pc].steam_id then mine = tostring(Player[pc].steam_id) end
 	local myTeam = teamOf(myData)
-	for _, obj in ipairs(getAllObjects() or {}) do
+	for _, obj in ipairs(moveObjects() or {}) do
 		if obj ~= self and obj ~= bridge.host and obj.hasTag and obj.hasTag("KTUIMini") then
 			local owner, data = ownerOf(obj)
 			local team = teamOf(data)
@@ -1292,7 +1332,10 @@ local function inEnemyRange(x, y, z)
 	local fdir, sdir = dirFromHeading(baseHeading), dirFromHeading(baseHeading + 90)
 	local hl, hw = halfLong(), halfWide()
 	for _, e in ipairs(enemies) do
-		if math.abs(e.y - y) <= toUnits(ENEMY_VERTICAL_IN) then
+		-- Conservative outer circles only reject provably disjoint ellipses.
+		local far = math.max(hl, hw) + math.max(e.a, e.b) + 1e-6
+		if math.abs(e.y - y) <= toUnits(ENEMY_VERTICAL_IN)
+			and (x - e.x)^2 + (z - e.z)^2 <= far * far then
 			for i = 0, 12 do
 				local px, pz = x, z
 				if i > 0 then
@@ -1318,6 +1361,7 @@ local function legNearEnemy(a, b)
 	local len = math.sqrt(dx * dx + dz * dz)
 	local n = math.max(1, math.ceil(len / toUnits(ENEMY_SAMPLE_IN)))
 	for i = 1, n do
+		checkpoint()
 		local t = i / n
 		if inEnemyRange(a.x + dx * t, a.y + (b.y - a.y) * t, a.z + dz * t) then return true end
 	end
@@ -1335,7 +1379,7 @@ end
 -- own climb (from where the base stands before it) and drop (to the floor
 -- after it), so a barricade then a lower rubble pile 3" further is two climbs.
 local OBSTACLE_GAP_IN = 1
-local function legTerrain(a, b)
+local function calculateTerrain(a, b)
 	local dx, dz = b.x - a.x, b.z - a.z
 	local len = math.sqrt(dx * dx + dz * dz)
 	local result = { left = false, centre = false, right = false,
@@ -1410,7 +1454,7 @@ local function legTerrain(a, b)
 	local function underRoof(t, floorY, top)
 		if t <= 0 or t >= 1 then return false end
 		local x, z = a.x + (b.x - a.x) * t, a.z + (b.z - a.z) * t
-		local hits = Physics.cast({ origin = { x = x, y = floorY + toUnits(PATH_LIFTS_IN[1]), z = z },
+		local hits = previewCast({ origin = { x = x, y = floorY + toUnits(PATH_LIFTS_IN[1]), z = z },
 			direction = { 0, 1, 0 }, type = 1, max_distance = top - floorY })
 		for _, h in ipairs(hits or {}) do
 			local ob = h.hit_object
@@ -1546,7 +1590,7 @@ local function legTerrain(a, b)
 		result.climbAt = t
 		local cx, cz = a.x + (b.x - a.x) * t, a.z + (b.z - a.z) * t
 		for _, off in ipairs(offs) do
-			local hits = Physics.cast({ origin = { x = cx + off[1], y = fromY + toUnits(PATH_LIFTS_IN[1]), z = cz + off[2] },
+			local hits = previewCast({ origin = { x = cx + off[1], y = fromY + toUnits(PATH_LIFTS_IN[1]), z = cz + off[2] },
 				direction = { 0, 1, 0 }, type = 1, max_distance = math.max(0, b.y - fromY) })
 			for _, h in ipairs(hits or {}) do
 				if solidHit(h) and h.point.y < b.y - toUnits(CLIMB_IGNORE_IN) then roof = "ceiling" end
@@ -1559,7 +1603,7 @@ local function legTerrain(a, b)
 		-- lands (its centre is on the surface by construction).
 		if not roof then
 			for _, off in ipairs(offs) do
-				local hits = Physics.cast({ origin = { x = cx + off[1], y = b.y + toUnits(0.3), z = cz + off[2] },
+				local hits = previewCast({ origin = { x = cx + off[1], y = b.y + toUnits(0.3), z = cz + off[2] },
 					direction = { 0, -1, 0 }, type = 1, max_distance = (b.y - a.y) + toUnits(0.3) - toUnits(CLIMB_IGNORE_IN) })
 				for _, h in ipairs(hits or {}) do
 					if solidHit(h) and h.point.y > fromY + toUnits(CLIMB_IGNORE_IN) then roof = "ceiling" end
@@ -1573,7 +1617,7 @@ local function legTerrain(a, b)
 	-- base must fully clear the edge it drops off).
 	if a.y - b.y > toUnits(CLIMB_IGNORE_IN) then
 		for _, off in ipairs(offs) do
-			local hits = Physics.cast({ origin = { x = b.x + off[1], y = a.y + toUnits(PATH_LIFTS_IN[1]), z = b.z + off[2] },
+			local hits = previewCast({ origin = { x = b.x + off[1], y = a.y + toUnits(PATH_LIFTS_IN[1]), z = b.z + off[2] },
 				direction = { 0, -1, 0 }, type = 1, max_distance = a.y - b.y })
 			for _, h in ipairs(hits or {}) do
 				if solidHit(h) and h.point.y > b.y + toUnits(CLIMB_IGNORE_IN) then roof = "roof" end
@@ -1609,6 +1653,13 @@ local function legTerrain(a, b)
 	return result
 end
 
+local function legTerrain(a, b)
+	T.facts = {}
+	local result = calculateTerrain(a, b)
+	T.facts = nil
+	return result
+end
+
 -- ------------------------------------------------- raised areas' edges ----
 -- Every raised area around the model (Vantage, upper floor, fire step) has its
 -- edge traced straight down onto the surface below it (thin white line): where
@@ -1639,7 +1690,8 @@ local Levels = (function()
 	local COVER_STEPS     = 6     -- ... up to this many steps (0.65" in all)
 	local WALL_IN      = 0.15     -- a wall face this close inside an edge (flush with it) gets no line
 	local AREA_IN      = 32       -- trace all terrain within this of the model (the whole killzone)
-	local SLICE_SEC    = 0.015    -- work per tick (30 Hz) before yielding
+	local SLICE_SEC    = 0.0015   -- edge work on frames with no route to compute
+	local MAX_PROBES   = 14
 	local COL_UNDER    = { 0.92, 0.92, 0.92 }   -- a raised level's edge, projected onto the surface below
 
 	local L = { version = 0, lines = nil, busy = false, sig = nil }
@@ -1647,13 +1699,23 @@ local Levels = (function()
 	local shared = bridge.edges
 
 	local function yield()
-		if shared.running and os.clock() - shared.sliceStart > SLICE_SEC then coroutine.yield() end
+		if shared.running and (os.clock() - shared.sliceStart >= SLICE_SEC or shared.probes >= MAX_PROBES) then
+			coroutine.yield()
+		end
+	end
+
+	local function edgeProbe(params)
+		if shared.running then
+			yield()
+			shared.probes = shared.probes + 1
+		end
+		return Physics.cast(params)
 	end
 
 	-- Surfaces under (x, z): { y, insig } for terrain tops and the table /
 	-- boards -- not models (KTUI minis, figurines) or this tool.
 	local function surfaces(x, z, fromY)
-		local hits = Physics.cast({ origin = { x = x, y = fromY, z = z }, direction = { 0, -1, 0 },
+		local hits = edgeProbe({ origin = { x = x, y = fromY, z = z }, direction = { 0, -1, 0 },
 			type = 1, max_distance = toUnits(60) })
 		local out = {}
 		for _, h in ipairs(hits or {}) do
@@ -1709,6 +1771,7 @@ local Levels = (function()
 		local half = math.floor(HEIGHT_WINDOW / 2)
 		local ys = {}
 		for i = 1, n do
+			if i % 16 == 0 then yield() end
 			local w = {}
 			for k = -half, half do w[#w + 1] = rawAt(i + k) end
 			table.sort(w)
@@ -1808,6 +1871,7 @@ local Levels = (function()
 		end
 		for i = g.i0, g.i1 - 1 do
 			for j = g.j0, g.j1 - 1 do
+				if j % 16 == 0 then yield() end
 				local c0, c1, c2, c3 = inside(i, j), inside(i + 1, j), inside(i + 1, j + 1), inside(i, j + 1)
 				if c0 or c1 or c2 or c3 then
 					local e = {}
@@ -1864,11 +1928,13 @@ local Levels = (function()
 		local kept, seen = {}, {}
 		for i = g.i0, g.i1 do
 			for j = g.j0, g.j1 do
+				if j % 16 == 0 then yield() end
 				local key = i .. ":" .. j
 				if not seen[key] and on(i, j) then
 					local region, stack, standable = {}, { { i, j } }, mine
 					seen[key] = true
 					while #stack > 0 do
+						if #region % 8 == 0 then yield() end
 						local c = table.remove(stack)
 						local ci, cj = c[1], c[2]
 						region[#region + 1] = ci .. ":" .. cj
@@ -1896,6 +1962,38 @@ local Levels = (function()
 		return kept
 	end
 
+	-- A single table.sort over the whole board can block a frame. Sort short
+	-- runs, then merge them with checkpoints, preserving all the samples.
+	local function sortHeights(heights)
+		local count, width = #heights, 128
+		for first = 1, count, width do
+			local run = {}
+			for k = first, math.min(first + width - 1, count) do run[#run + 1] = heights[k] end
+			table.sort(run)
+			for k, v in ipairs(run) do heights[first + k - 1] = v end
+			yield()
+		end
+		local buffer = {}
+		while width < count do
+			for first = 1, count, width * 2 do
+				local mid = math.min(first + width, count + 1)
+				local last = math.min(first + 2 * width, count + 1)
+				local left, right = first, mid
+				for at = first, last - 1 do
+					if right >= last or (left < mid and heights[left] <= heights[right]) then
+						buffer[at], left = heights[left], left + 1
+					else
+						buffer[at], right = heights[right], right + 1
+					end
+					if at % 128 == 0 then yield() end
+				end
+			end
+			heights, buffer = buffer, heights
+			width = width * 2
+		end
+		return heights
+	end
+
 	local function compute(o, rect)
 		local out = {}
 		local g = { o = o, cell = toUnits(CELL_IN), tol = toUnits(LEVEL_TOL_IN), fromY = o.y + toUnits(30), s = {} }
@@ -1907,22 +2005,23 @@ local Levels = (function()
 			for j = g.j0, g.j1 do
 				local list = surfaces(o.x + i * g.cell, o.z + j * g.cell, g.fromY)
 				g.s[i .. ":" .. j] = list
-				for _, s in ipairs(list) do heights[#heights + 1] = s end
+				for _, s in ipairs(list) do heights[#heights + 1] = s.y end
 			end
 			yield()
 		end
 		-- 2. Group the heights into levels: a level spans at most LEVEL_TOL_IN from
 		--    its lowest surface (no chaining up through rubble / slopes) and its
 		--    height is the median -- the typical surface, not the highest bump.
-		table.sort(heights, function(a, b) return a.y < b.y end)
+		heights = sortHeights(heights)
 		local levels = {}
-		for _, s in ipairs(heights) do
+		for k, height in ipairs(heights) do
+			if k % 64 == 0 then yield() end
 			local last = levels[#levels]
-			if last and s.y - last.min <= g.tol then
-				last.ys[#last.ys + 1] = s.y
-				last.max, last.n = s.y, last.n + 1
+			if last and height - last.min <= g.tol then
+				last.ys[#last.ys + 1] = height
+				last.max, last.n = height, last.n + 1
 			else
-				levels[#levels + 1] = { min = s.y, max = s.y, ys = { s.y }, n = 1 }
+				levels[#levels + 1] = { min = height, max = height, ys = { height }, n = 1 }
 			end
 		end
 		for _, lv in ipairs(levels) do
@@ -1933,6 +2032,7 @@ local Levels = (function()
 		--    killzone board -- the TTS table under it is hit by every ray too).
 		local tops = {}
 		for _, list in pairs(g.s) do
+			yield()
 			local hi = nil
 			for _, s in ipairs(list) do
 				if hi == nil or s.y > hi then hi = s.y end
@@ -1998,7 +2098,7 @@ local Levels = (function()
 			-- edge with upward rays from the floor -- the same test -- until nothing
 			-- is overhead, and draw the line just there.
 			local function covered(x, z, baseY)
-				local hits = Physics.cast({ origin = { x = x, y = baseY + toUnits(PATH_LIFTS_IN[1]), z = z },
+				local hits = edgeProbe({ origin = { x = x, y = baseY + toUnits(PATH_LIFTS_IN[1]), z = z },
 					direction = { 0, 1, 0 }, type = 1, max_distance = lv.top - baseY })
 				for _, h in ipairs(hits or {}) do
 					local ob = h.hit_object
@@ -2013,7 +2113,7 @@ local Levels = (function()
 			-- clear there, so no line.
 			local function walled(x0, z0, ux, uz, baseY)
 				local q = toUnits(COVER_STEP_IN)
-				local hits = Physics.cast({ origin = { x = x0 + ux * q, y = baseY + toUnits(PATH_LIFTS_IN[1]), z = z0 + uz * q },
+				local hits = edgeProbe({ origin = { x = x0 + ux * q, y = baseY + toUnits(PATH_LIFTS_IN[1]), z = z0 + uz * q },
 					direction = { x = -ux, y = 0, z = -uz }, type = 1, max_distance = q + toUnits(WALL_IN) })
 				for _, h in ipairs(hits or {}) do
 					local ob = h.hit_object
@@ -2087,7 +2187,7 @@ local Levels = (function()
 			end
 		end
 		local n, sx, sy, sz, tx0, tx1, tz0, tz1 = 0, 0, 0, 0, math.huge, -math.huge, math.huge, -math.huge
-		for _, ob in ipairs(getAllObjects() or {}) do
+		for _, ob in ipairs(moveObjects() or {}) do
 			if ob ~= self and isPathTerrain(ob) then
 				local pp = ob.getPosition()
 				if math.abs(pp.x - o.x) <= lim and math.abs(pp.z - o.z) <= lim
@@ -2140,7 +2240,13 @@ local Levels = (function()
 	-- then only the circle is drawn).
 	function L.step()
 		if not job then return false end
-		shared.sliceStart, shared.running = os.clock(), true
+		-- Another player may have finished the shared job between our frames.
+		if shared.cache and shared.cache.sig == L.sig then
+			job, L.busy, L.lines = nil, false, shared.cache.lines
+			L.version = L.version + 1
+			return true
+		end
+		shared.sliceStart, shared.running, shared.probes = os.clock(), true, 0
 		local ok, lines = coroutine.resume(job)
 		shared.running = false
 		if ok and coroutine.status(job) ~= "dead" then return false end
@@ -2375,13 +2481,18 @@ local function hudHide(color)
 end
 
 -- ------------------------------------------------------------- update loop ---
-local function tick()
-	if phase ~= PHASE_MOVE or not controlColor then return end
+function Preview.invalidate()
+	Preview.job, Preview.running, T.facts = nil, false, nil
+	Preview.nextDraw, Preview.nextPoll = 0, 0
+	lastSig, prevRaw, prevEndPos = nil, 0, nil
+end
 
+function Preview.applyAdjust()
 	-- Drain queued 1/2 budget presses. The key handler only ADDS to the queue
 	-- (cheapest possible), so no press is ever lost even when hit faster than the
 	-- frame rate; here we apply the whole accumulated total at once.
 	if adjustQueue ~= 0 then
+		Preview.invalidate()
 		local applied = adjustQueue
 		if maxInches() + applied < usedInches then
 			applied = usedInches - maxInches()
@@ -2389,15 +2500,14 @@ local function tick()
 		modifier = modifier + applied
 		adjustQueue = 0
 	end
+end
 
-	-- Raised areas' edges: started at move start (Levels.begin); advance a running
-	-- trace by one slice.
-	if Levels.busy then Levels.step() end
-
+local function prepare(now)
 	local pointer = Player[controlColor].getPointerPosition()
 	if not pointer then return end
 	resizeCatcher()   -- match the catch area to the CURRENT leg's remaining reach (no-op unless it changed)
 	followCursor(pointer)
+	if Preview.job then return end   -- keep tracking number keys during a long calculation
 
 	-- The area lives on the helper and is redrawn only when it changes. When it
 	-- moves on/off the helper (spawn finished), force a Global redraw so it isn't
@@ -2429,20 +2539,24 @@ local function tick()
 	local sig = string.format("%d_%d_%d_%d_%d_%s_%d_%d",
 		math.floor(px / g + 0.5), math.floor(py / g + 0.5), math.floor(pz / g + 0.5),
 		usedInches, modifier, tostring(autoMode), #committedLegs, Levels.version)
-	ticksSinceDraw = ticksSinceDraw + 1
-	if sig == lastSig then return end
-	-- Throttle: leave lastSig untouched so the change is drawn on a later tick.
-	if lastSig ~= nil and ticksSinceDraw < DRAW_EVERY_N_TICKS then return end
+	if sig == lastSig or now < Preview.nextDraw then return end
 	lastSig = sig
-	ticksSinceDraw = 0
+	Preview.nextDraw = now + DRAW_EVERY_N_TICKS / PREVIEW_HZ
+	local point = { x = pointer.x, y = pointer.y, z = pointer.z }
+	Preview.job = coroutine.create(function()
+		local raw, e = legPreview(point)
+		local terrain = legTerrain(curPos, e)
+		checkpoint()
+		return { raw = raw, endpoint = e, terrain = terrain }
+	end)
+end
+
+local function showPreview(result)
+	local raw, e, terrain = result.raw, result.endpoint, result.terrain
+	local areaOnHelper = (catcherHelper ~= nil and lastAreaOnHelper)
 
 	local active = {}
-	readoutText = nil
-
-	local raw, e = legPreview(pointer)
 	prevRaw, prevEndPos = raw, e
-	local terrain = legTerrain(curPos, e)
-	prevTerrain = terrain
 	appendLegCorridor(active, curPos, e, COL_LEG, terrain)
 	-- A drop: also show the base where it steps off (start height, straight
 	-- above the landing spot), so you can see it clears the edge.
@@ -2499,19 +2613,45 @@ local function tick()
 	hudShow(controlColor, readoutText)
 end
 
+local function tick()
+	if phase ~= PHASE_MOVE or not controlColor then return end
+	Preview.applyAdjust()
+	local now = os.clock()
+	if now >= Preview.nextPoll then
+		Preview.nextPoll = now + 1 / PREVIEW_HZ
+		prepare(now)
+	end
+	if Preview.job then
+		Preview.deadline, Preview.rays, Preview.running = os.clock() + Preview.slice, 0, true
+		local ok, result = coroutine.resume(Preview.job)
+		Preview.running = false
+		if not ok then error(result) end
+		if coroutine.status(Preview.job) == "dead" then
+			Preview.job = nil
+			showPreview(result)
+		end
+	elseif Levels.busy and now >= Preview.nextEdge then
+		-- The optional edge guide never competes with the live route.
+		Preview.nextEdge = now + 1 / PREVIEW_HZ
+		Levels.step()
+	end
+end
+
 local function startLoop()
 	if loopHandle then return end
-	loopHandle = Wait.time(function()
+	local function frame()
+		loopHandle = nil
+		if phase ~= PHASE_MOVE then return end
 		local ok, err = pcall(tick)
-		if not ok then bridge.fail(err) end
-	end, 1 / PREVIEW_HZ, -1)
+		if not ok then bridge.fail(err); return end
+		if phase == PHASE_MOVE then loopHandle = Wait.frames(frame, 1) end
+	end
+	loopHandle = Wait.frames(frame, 1)
 end
 
 local function stopLoop()
-	if loopHandle then
-		Wait.stop(loopHandle)
-		loopHandle = nil
-	end
+	Preview.invalidate()
+	if loopHandle then Wait.stop(loopHandle); loopHandle = nil end
 end
 
 -- --------------------------------------------------------- click catcher ----
@@ -2921,6 +3061,7 @@ local function beginMove(pc, forcedBase, mode)
 	baseMove     = forcedBase or (moveStat + (chargeMode and CHARGE_BONUS or 0))
 	-- A Dash is a fixed 3": Injured only shortens Move and Charge.
 	injuredCut   = forcedBase and 0 or injuredMoveCut(moveStat)
+	sceneObjects = getAllObjects()
 	scanOpenings()
 	Doors.scan()
 	Ladders.scan()
@@ -2941,10 +3082,10 @@ local function beginMove(pc, forcedBase, mode)
 	autoMode     = true
 	Levels.reset()
 	Levels.begin(startPos)
+	sceneObjects = nil
 	committedLegs = {}
 	history      = {}
 	lastSig      = nil
-	ticksSinceDraw = 0
 	hudText      = nil
 	lastAreaKey  = nil
 	lastAreaOnHelper = false
@@ -2956,9 +3097,9 @@ local function beginMove(pc, forcedBase, mode)
 	setActiveMove(pc, true)
 end
 
-local function commitLeg(rawIn, endPos, terrain)
+local function commitLeg(rawIn, endPos)
 	if rawIn <= 1e-6 then return false end
-	terrain = terrain or legTerrain(curPos, endPos)
+	local terrain = legTerrain(curPos, endPos)
 	if terrain.blocked then
 		local why = {
 			wall = "Walls can't be crossed: go through an open door, breach, hatchway or doorway (or over a wall with no floor behind it).",
@@ -2990,20 +3131,26 @@ local function commitLeg(rawIn, endPos, terrain)
 	return true
 end
 
+-- A route may be several frames behind the cursor. Discard the unfinished
+-- preview and check the live target synchronously for both left-click and 9.
+function Preview.target(pc)
+	Preview.applyAdjust()
+	local raw, target = prevRaw, prevEndPos
+	local pointer = Player[pc] and Player[pc].getPointerPosition()
+	Preview.invalidate()
+	if pointer then return legPreview(pointer) end
+	return raw, target
+end
+
 -- LEFT-click: commit the current leg and start the next. A click that would
 -- commit a ZERO-length leg finishes the move instead - this happens when the
 -- budget is spent (ghost can't advance) or when you click again without moving
 -- the cursor (a "double-click" to confirm). Recompute from the live pointer so a
 -- double-click faster than a tick still reads the true leg length.
 local function advance(pc)
-	local pointer = Player[pc] and Player[pc].getPointerPosition()
-	if pointer then
-		local raw, e = legPreview(pointer)
-		prevRaw, prevEndPos = raw, e
-		prevTerrain = nil   -- recomputed by commitLeg for this exact end point
-	end
-	if not prevEndPos then return end
-	if prevRaw < FINISH_EPS_IN then
+	local raw, target = Preview.target(pc)
+	if not target then return end
+	if raw < FINISH_EPS_IN then
 		-- Finish only if we've already moved or the budget is spent; otherwise
 		-- ignore, so a stray click at the very start doesn't end the move instantly.
 		if #committedLegs > 0 or remainingInches() <= 0 then
@@ -3011,7 +3158,7 @@ local function advance(pc)
 		end
 		return
 	end
-	commitLeg(prevRaw, prevEndPos, prevTerrain)
+	commitLeg(raw, target)
 end
 
 -- RIGHT-click: undo the last leg (or cancel from the first).
@@ -3021,13 +3168,15 @@ local function stepBack(pc)
 		return
 	end
 	local s = table.remove(history)
+	Preview.invalidate()
 	restoreFrom(s)
 	msg(pc, "Stepped back.", COL_LEG)
 end
 
 -- Key 9: commit the current leg (if any) and finish.
 local function finishNow(pc)
-	if prevEndPos and prevRaw >= FINISH_EPS_IN and not commitLeg(prevRaw, prevEndPos, prevTerrain) then
+	local raw, target = Preview.target(pc)
+	if target and raw >= FINISH_EPS_IN and not commitLeg(raw, target) then
 		return   -- unaffordable step: stay in the move (commitLeg explained why)
 	end
 	finishMove(pc)
@@ -3035,8 +3184,8 @@ end
 
 -- Key 3: switch between AUTO (terrain + enemy rules) and FREE (distance only).
 local function toggleAutoMode(pc)
+	Preview.invalidate()
 	autoMode = not autoMode
-	prevTerrain = nil
 	if autoMode then
 		msg(pc, "Auto move: terrain costs, walls and enemy control range are applied.", COL_LEG)
 	else

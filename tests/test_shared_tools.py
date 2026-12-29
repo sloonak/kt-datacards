@@ -838,6 +838,28 @@ print("sprint catcher ok")
 """
     run_lua(script, "sprint catcher ok")
 
+
+# Move schedules the next frame, Sprint uses a repeating timer. Keep the clock
+# fixed within a frame so the cast budget is deterministic on any test runner.
+MOVE_WAIT = r'''
+local clock = 0
+os.clock = function() return clock end
+Wait = {
+    time = function(fn, delay, repetitions)
+        if repetitions == -1 then waits[#waits + 1] = fn end
+        return #waits
+    end,
+    frames = function(fn, delay)
+        if delay == 1 then
+            waits[#waits + 1] = function() clock = clock + 1 / 60; fn() end
+            return #waits
+        end
+    end,
+    stop = function(id) waits[id] = function() end end,
+}
+'''
+
+
 def test_move_node_runs_sessions_per_player():
     script = r'''
 math.atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
@@ -851,10 +873,7 @@ Player = {Red = {getPointerPosition = function() return {x = 0, y = 0, z = 0} en
     Blue = {getPointerPosition = function() return {x = 0, y = 0, z = 0} end, broadcast = function() end}}
 Color = {White = {}, fromString = function()
     return {lerp = function() return {toHex = function() return "FFFFFF" end} end} end}
-Wait = {time = function(fn, delay, repetitions)
-    if repetitions == -1 then waits[#waits + 1] = fn end
-    return #waits
-end, stop = function() end, frames = function() end}
+''' + MOVE_WAIT + r'''
 JSON = {decode = function() return {base = {x = 32, z = 32}, stats = {Move = 6, Wounds = 8}, wounds = 8} end}
 Physics = {cast = function() return {} end}
 WebRequest = {get = function() end}
@@ -1029,10 +1048,7 @@ pointer = {x = 0, y = 1, z = 4}
 Player = {Red = {steam_id = "me", getPointerPosition = function() return pointer end, broadcast = function() end}}
 Color = {White = {}, fromString = function()
     return {lerp = function() return {toHex = function() return "FFFFFF" end} end} end}
-Wait = {time = function(fn, delay, repetitions)
-    if repetitions == -1 then waits[#waits + 1] = fn end
-    return #waits
-end, stop = function() end, frames = function() end}
+''' + MOVE_WAIT + r'''
 local states = {rider = {base = {x = 42, z = 75}, owner = "me", info = {categories = {"OPERATIVE", "EXODITE DRAGON MASTER", "MOUNTED"}}},
     foe = {base = {x = 32, z = 32}, owner = "them", info = {categories = {"OPERATIVE", "KASRKIN"}}}}
 JSON = {decode = function(s) return states[s] end}
@@ -1133,12 +1149,16 @@ assert(load(RULES_LUA, "rules", "t", riderEnv))()
 rider.getVar = function(k) return riderEnv[k] end
 rider.call = function(name, p) return riderEnv[name](p) end
 function getObjectFromGUID(g) return g == "rider" and rider or nil end
--- Start an action, aim, one tick; returns the readout.
+-- Sprint draws on the first tick. A Move path can take several frames.
 function aim(action, at)
     pointer = at
     if action then assert(sharedStartMove({guid = "rider", color = "Red", action = action})) end
-    waits[#waits]()
-    return hud.ktmove_txt_Red or ""
+    local previous = drawn
+    for _ = 1, 30 do
+        waits[#waits]()
+        if (vars.KT_SHARED_MOVE_ACTIVE_Red or "") == "" or drawn ~= previous then return hud.ktmove_txt_Red or "" end
+    end
+    error("preview did not finish: " .. table.concat(errors, "; "))
 end
 function key(n) return sharedModelEvent({guid = "rider", color = "Red", event = "number", number = n}) end
 function click() KTSharedMoveCatcherClick(rider, "Red", false) end
@@ -1346,6 +1366,30 @@ realPrint("sprint end ok")
     run_lua(script, "sprint end ok")
 
 
+def test_move_node_finishes_against_the_current_pointer_during_a_pending_preview():
+    script = sprint_terrain_script(r'''
+onLoad()
+local cast, calls = Physics.cast, 0
+Physics.cast = function(p) calls = calls + 1; return cast(p) end
+box("Ruin", -3, 3, 1.5, 10, 5)
+pointer = {x = 0, y = 5, z = 2.5}
+assert(sharedStartMove({guid = "rider", color = "Red", action = "dash"}))
+calls = 0
+waits[#waits]()
+assert(calls > 0 and calls <= 20, "casts in the first frame: " .. calls)
+key(9)
+assert(not placed and vars.KT_SHARED_MOVE_ACTIVE_Red == "host:rider", "Dash cannot climb even mid-preview")
+-- Start another preview of the same climb, then finish at a different, legal point.
+waits[#waits]()
+pointer = {x = 0, y = 1, z = -2}
+key(9)
+assert(placed and math.abs(placed[3] + 2) < 1e-6, "finish must use the current pointer")
+assert(#errors == 0, table.concat(errors, "; "))
+realPrint("preview ok")
+''')
+    run_lua(script, "preview ok")
+
+
 def test_move_node_ladder_climbs_cost_1_inch_once_per_action():
     """Universal Equipment ladders (errata 02-12) on the Move node's Move / Dash."""
     script = sprint_terrain_script(r'''
@@ -1354,13 +1398,6 @@ states.rider.stats = {Move = 16}
 function moving() return (vars.KT_SHARED_MOVE_ACTIVE_Red or "") ~= "" end
 function stop() if moving() then key(0) end; boxes, minis, placed = {}, {}, nil end
 function back() KTSharedMoveCatcherClick(rider, "Red", true) end
--- The Move readout redraws every 2nd tick: tick a few times.
-local aimOnce = aim
-function aim(action, at)
-    local text = aimOnce(action, at)
-    for _ = 1, 3 do waits[#waits]() end
-    return hud.ktmove_txt_Red or text
-end
 -- A 4" ruin with a ladder against it: one drag onto the top past the ladder.
 local function ruin(ladderX, ladderZ0, ladderZ1)
     box("Ruin", -3, 3, 3, 10, 5)
@@ -1480,8 +1517,7 @@ def test_move_node_carries_an_unfinished_edge_trace_into_the_next_move():
         return r"""
 math.atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
 vars, waits, hud = {}, {}, {}
-local casts, clock = 0, 0
-os.clock = function() clock = clock + 0.004; return clock end
+local casts = 0
 Global = {getVar = function(k) return vars[k] end, setVar = function(k, v) vars[k] = v end,
     setVectorLines = function() end,
     UI = {getXml = function() return "ktmove_hud_v5 ktmove_hud_v4 ktmove_hud_v3 kttip_hud_v4 kttip_hud_v3" end, setXml = function() end,
@@ -1489,10 +1525,7 @@ Global = {getVar = function(k) return vars[k] end, setVar = function(k, v) vars[
 Player = {Red = {getPointerPosition = function() return {x = 0, y = 1, z = 0} end, broadcast = function() end}}
 Color = {White = {}, fromString = function()
     return {lerp = function() return {toHex = function() return "FFFFFF" end} end} end}
-Wait = {time = function(fn, delay, repetitions)
-    if repetitions == -1 then waits[#waits + 1] = fn end
-    return #waits
-end, stop = function() end, frames = function() end}
+""" + MOVE_WAIT + r"""
 JSON = {decode = function() return {} end}
 Physics = {cast = function() casts = casts + 1; return {} end}
 WebRequest = {get = function() end}
@@ -1523,20 +1556,25 @@ function getObjectFromGUID(g) return models[g] end
 """ + node_script("move") + r"""
 onLoad()
 local INTERRUPT = """ + ("true" if interrupt else "false") + r"""
+local function frame()
+    local before = casts
+    waits[#waits]()
+    -- The pointer stays at the origin. After the first preview only the
+    -- background edge trace should cast rays, even with a coarse clock.
+    assert(casts - before <= 14, "edge trace exceeded its frame budget")
+end
 assert(sharedStartMove({guid = "m1", color = "Red", action = "move"}))
-local loop = waits[#waits]
-for i = 1, (INTERRUPT and 20 or 100000) do
+for i = 1, (INTERRUPT and 20 or 500) do
     if vars.KT_MOVE_EDGES_SIG then break end
-    loop()
+    frame()
 end
 if INTERRUPT then
     assert(not vars.KT_MOVE_EDGES_SIG, "trace still running when the move ends")
     assert(sharedModelEvent({guid = "m1", color = "Red", event = "number", number = 0}))
     assert(sharedStartMove({guid = "m1", color = "Red", action = "move"}))
-    loop = waits[#waits]
-    for i = 1, 100000 do
+    for i = 1, 500 do
         if vars.KT_MOVE_EDGES_SIG then break end
-        loop()
+        frame()
     end
 end
 assert(vars.KT_MOVE_EDGES_SIG, "trace finished")
@@ -1641,6 +1679,31 @@ end
 assert(count == 2, count)
 print("{branch} ok")
 """, f"{branch} ok")
+
+
+def test_move_hud_updates_only_the_distance_and_restores_hidden_rows():
+    hud = (CONFIG / "defaults" / "tts-script" / "kt-hud.lua").read_text(encoding="utf-8")
+    run_lua(hud + r'''
+local values, attrs, vars, writes = {}, {}, {}, 0
+Global = {UI = {
+    setValue = function(id, v) values[id] = v; writes = writes + 1 end,
+    setAttribute = function(id, k, v) attrs[id .. "." .. k] = v; writes = writes + 1 end,
+    getAttribute = function(id, k) return attrs[id .. "." .. k] end,
+}, setVar = function(k, v) vars[k] = v end, getVar = function(k) return vars[k] end}
+local id = "ktmove_txt_Red"
+ktHudWrite(id, 'Reposition\n1.0" / 6"')
+writes = 0
+ktHudWrite(id, 'Reposition\n2.0" / 6"')
+assert(writes == 1 and values[id .. "_2"] == '2.0" / 6"', "distance only")
+attrs[id .. "_1.active"] = "false"
+ktHudWrite(id, 'Reposition\n3.0" / 6"')
+assert(attrs[id .. "_1.active"] == "true", "title restored")
+ktHudWrite(id, 'Reposition\n3.0" / 6"\n- blocked by a wall')
+assert(attrs[id .. "_3.active"] == "true", "warning shown")
+ktHudWrite(id, 'Reposition\n2.0" / 6"')
+assert(attrs[id .. "_3.active"] == "false", "warning cleared")
+print("hud writes ok")
+''', "hud writes ok")
 
 
 def test_hud_keeps_rich_text_out_of_the_global_ui():

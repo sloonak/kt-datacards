@@ -107,6 +107,8 @@ function ktHudLines(rich, default)
 	return lines
 end
 
+local moveHudRows = {}
+
 -- Row `id` (ktmove_txt_<Colour> or kttip_txt_<Colour>) shows `rich`; nil hides it.
 function ktHudWrite(id, rich)
 	local colour = id:match("_txt_(%a+)$") or "White"
@@ -116,8 +118,23 @@ function ktHudWrite(id, rich)
 		for i = KT_HUD_LINES, #lines do rest[#rest + 1] = lines[i].text end
 		lines[KT_HUD_LINES].text = table.concat(rest, "  ")
 	end
+	-- Only change the distance if the same two-line display is still ours.
+	local old = moveHudRows[id]
+	local twoRows = #lines == 2 and id:find("ktmove_txt_", 1, true) == 1
+	local quick = twoRows and old and old.rich ~= rich and old.title == lines[1].text
+		and old.c1 == lines[1].color and old.c2 == lines[2].color
+	if quick then
+		local ok, owns = pcall(function()
+			return Global.getVar("KTHUD_" .. id) == old.rich
+				and Global.UI.getAttribute(id .. "_1", "active") == "true"
+				and Global.UI.getAttribute(id .. "_2", "active") == "true"
+		end)
+		quick = ok and owns
+	end
+	moveHudRows[id] = nil
 	pcall(function() Global.setVar("KTHUD_" .. id, rich or "") end)
-	pcall(function()
+	local wrote = pcall(function()
+		if quick then Global.UI.setValue(id .. "_2", lines[2].text); return end
 		for i = 1, KT_HUD_LINES do
 			local line, lineId = lines[i], id .. "_" .. i
 			if line then
@@ -130,6 +147,9 @@ function ktHudWrite(id, rich)
 			end
 		end
 	end)
+	if wrote and twoRows then
+		moveHudRows[id] = { rich = rich, title = lines[1].text, c1 = lines[1].color, c2 = lines[2].color }
+	end
 end
 
 local function ktHudPanel(panelId, version, rowPrefix, private)
