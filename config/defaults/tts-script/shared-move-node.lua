@@ -79,13 +79,18 @@ local function isPathTerrain(obj)
 end
 isPathTerrain = oncePerLeg(isPathTerrain)
 
+-- Many height probes hit the same terrain and board in one leg.
+local objectGUID = oncePerLeg(function(obj)
+	local ok, guid = pcall(function() return obj.getGUID() end)
+	return ok and guid or nil
+end)
+
 -- Whether two hit objects are the same piece (by reference or GUID: separate
 -- Physics.cast calls may hand back different references to one object).
 local function samePiece(a, b)
 	if a == b then return true end
-	local ok1, g1 = pcall(function() return a.getGUID() end)
-	local ok2, g2 = pcall(function() return b.getGUID() end)
-	return ok1 and ok2 and g1 ~= nil and g1 == g2
+	local guid = objectGUID(a)
+	return guid ~= nil and guid == objectGUID(b)
 end
 
 -- Top of `obj` at (x, z): the first hit on it of a ray straight down from well
@@ -95,7 +100,7 @@ local function topOf(obj, x, z, fromY)
 		direction = { 0, -1, 0 }, type = 1, max_distance = toUnits(TOP_PROBE_IN) * 2 })
 	local best = nil
 	for _, h in ipairs(hits or {}) do
-		if h.point and samePiece(h.hit_object, obj) and (best == nil or h.point.y > best) then best = h.point.y end
+		if h.point and (best == nil or h.point.y > best) and samePiece(h.hit_object, obj) then best = h.point.y end
 	end
 	return best
 end
@@ -211,10 +216,8 @@ end
 local openings, openingKeys = {}, {}
 T.openings, T.openingKeys = openings, openingKeys
 local function guidKey(obj)
-	local ok, g = pcall(function() return obj.getGUID() end)
-	return (ok and g) or tostring(obj)
+	return objectGUID(obj) or tostring(obj)
 end
-guidKey = oncePerLeg(guidKey)
 
 local function scanOpenings()
 	for k in pairs(openings) do openings[k] = nil end
@@ -266,6 +269,37 @@ local function isWall(obj)
 end
 isWall = oncePerLeg(isWall)
 
+-- A Move merges the three corridor lines by GUID and takes the highest hit.
+-- Only an actual probe at the top of the world bounds proves that no later
+-- probe on this piece can raise that maximum. A ledge below it is not enough.
+local upperBound = oncePerLeg(function(obj)
+	local ok, top = pcall(function()
+		local b = obj.getBounds()
+		if b.size.y > 0 then return b.center.y + b.size.y / 2 end
+	end)
+	return ok and top or math.huge
+end)
+
+local function pathTop(obj, key, point, ux, uz, peaks)
+	if peaks then
+		-- Keep the line hit for highlighting. These pieces cost nothing to cross.
+		if isInsignificant(obj) then return point.y end
+		if peaks[key] then return peaks[key] end
+	end
+	local top = nil
+	for _, k in ipairs(TOP_PROBE_STEPS_IN) do
+		local t = topOf(obj, point.x + ux * toUnits(k), point.z + uz * toUnits(k), point.y)
+		if t and (top == nil or t > top) then
+			top = t
+			if peaks and t == upperBound(obj) then
+				peaks[key] = t
+				break
+			end
+		end
+	end
+	return top or point.y
+end
+
 -- One corridor line a -> b at foot level. A base walks LEVEL and then climbs or
 -- drops, so the line is cast horizontally at the start height (a rampart on a
 -- Vantage edge) and at the end height (terrain at the destination) -- a straight
@@ -275,7 +309,7 @@ isWall = oncePerLeg(isWall)
 -- { [key] = { tIn, tOut, top } } with t the fraction along the leg (a forward
 -- hit is where the line enters a piece, a backward hit where it leaves; a side
 -- never hit means the line starts/ends inside it).
-local function lineTerrain(a, b)
+local function lineTerrain(a, b, peaks)
 	local pieces, wall = {}, false
 	local function scan(origin, dir, len, forward)
 		local hits = cast({ origin = origin, direction = dir, type = 1, max_distance = len })
@@ -287,17 +321,11 @@ local function lineTerrain(a, b)
 			if h.point and isPathTerrain(obj) and not openingKeys[guidKey(obj)] and isWall(obj) then
 				wall = true
 			elseif h.point and isPathTerrain(obj) and not openingKeys[guidKey(obj)] then
-				local top = nil
-				for _, k in ipairs(TOP_PROBE_STEPS_IN) do
-					local t = topOf(obj, h.point.x + ux * toUnits(k), h.point.z + uz * toUnits(k), h.point.y)
-					if t and (top == nil or t > top) then top = t end
-				end
-				top = top or h.point.y
+				local key = guidKey(obj)
+				local top = pathTop(obj, key, h.point, ux, uz, peaks)
 				local dx, dz = h.point.x - origin.x, h.point.z - origin.z
 				local t = math.min(1, math.sqrt(dx * dx + dz * dz) / len)
 				if not forward then t = 1 - t end
-				local ok, g = pcall(function() return obj.getGUID() end)
-				local key = (ok and g) or tostring(obj)
 				local p = pieces[key]
 				if not p then
 					p = { top = top, insig = isInsignificant(obj), razor = isRazorWire(obj), obj = obj }
@@ -481,7 +509,7 @@ local function moveObjects() return sceneObjects or getAllObjects() end
 
 -- Only the live preview may yield. Keep the same rays and sample spacing as a
 -- click, but spread them across frames. Cap rays too on coarse clocks.
-local Preview = { slice = 0.003, maxRays = 20, nextPoll = 0, nextEdge = 0, nextDraw = 0 }
+local Preview = { slice = 0.003, maxRays = 20, nextPoll = 0, nextDraw = 0 }
 local function checkpoint()
 	if Preview.running and os.clock() >= Preview.deadline then coroutine.yield() end
 end
@@ -1048,7 +1076,8 @@ local Rules = (function()
 		local n = math.max(2, math.ceil(len / toUnits(GAP_SAMPLE_IN)))
 		local function at(t) return surface(a.x + dx * t, a.z + dz * t, fromY) end
 		local s, f = {}, {}
-		for i = 0, n do s[i], f[i] = at(i / n) end
+		-- The starting height is already a.y. Only samples 1 through n are read.
+		for i = 1, n do s[i], f[i] = at(i / n) end
 		local step, landIn = toUnits(R.STEP_IGNORE_IN), toUnits(R.JUMP_IGNORE_IN)
 		local minWidth = 2 * reach(dx / len, dz / len)
 		-- The boundary between samples k-1 and k where `ok` turns from want to not want.
@@ -1387,9 +1416,10 @@ local function calculateTerrain(a, b)
 		jumps = 0, dropFreeUsed = 0 }
 	if len < 1e-6 or not autoMode then return result end
 	local sx, sz = -dz / len * halfWide(), dx / len * halfWide()
-	local all, wall = {}, false
+	local all, wall, peaks = {}, false, {}
 	local function probe(key, ox, oz)
-		local pieces, hitWall = lineTerrain({ x = a.x + ox, y = a.y, z = a.z + oz }, { x = b.x + ox, y = b.y, z = b.z + oz })
+		local pieces, hitWall = lineTerrain({ x = a.x + ox, y = a.y, z = a.z + oz },
+			{ x = b.x + ox, y = b.y, z = b.z + oz }, peaks)
 		if hitWall then
 			result[key], wall = true, true
 		end
@@ -1531,9 +1561,8 @@ local function calculateTerrain(a, b)
 	-- Climbing onto / dropping off something the rays didn't run into. Climbing
 	-- onto or dropping off Insignificant terrain (a fire step) is free.
 	if toInches(b.y - level) >= Rules.STEP_IGNORE_IN then
-		local under = Rules.standingOn(b)
-		if not (under and isInsignificant(under)) then
-			ladderClimb(toInches(b.y - level), #events == 0 and ladderFree and Ladders.costAt(under, a, b.y))
+		if not (endOn and isInsignificant(endOn)) then
+			ladderClimb(toInches(b.y - level), #events == 0 and ladderFree and Ladders.costAt(endOn, a, b.y))
 		end
 	end
 	local lastEv = events[#events]
@@ -1695,7 +1724,7 @@ local Levels = (function()
 	local COL_UNDER    = { 0.92, 0.92, 0.92 }   -- a raised level's edge, projected onto the surface below
 
 	local L = { version = 0, lines = nil, busy = false, sig = nil }
-	local job, insigCache = nil, {}
+	local job
 	local shared = bridge.edges
 
 	local function yield()
@@ -1712,8 +1741,8 @@ local Levels = (function()
 		return Physics.cast(params)
 	end
 
-	-- Surfaces under (x, z): { y, insig } for terrain tops and the table /
-	-- boards -- not models (KTUI minis, figurines) or this tool.
+	-- The outline needs only the heights. Include both terrain and the table /
+	-- boards. A Figurine only counts if it qualifies as terrain.
 	local function surfaces(x, z, fromY)
 		local hits = edgeProbe({ origin = { x = x, y = fromY, z = z }, direction = { 0, -1, 0 },
 			type = 1, max_distance = toUnits(60) })
@@ -1721,12 +1750,8 @@ local Levels = (function()
 		for _, h in ipairs(hits or {}) do
 			local o = h.hit_object
 			if h.point and o ~= nil and o ~= self and o ~= bridge.host and o ~= catcherHelper then
-				if isPathTerrain(o) then
-					local k = guidKey(o)
-					if insigCache[k] == nil then insigCache[k] = isInsignificant(o) end
-					out[#out + 1] = { y = h.point.y, insig = insigCache[k] }
-				elseif not (o.hasTag and o.hasTag("KTUIMini")) and o.type ~= "Figurine" then
-					out[#out + 1] = { y = h.point.y, insig = false }
+				if not (o.hasTag and o.hasTag("KTUIMini")) and (o.type ~= "Figurine" or isPathTerrain(o)) then
+					out[#out + 1] = h.point.y
 				end
 			end
 		end
@@ -1735,8 +1760,8 @@ local Levels = (function()
 	end
 
 	local function hasLevel(list, y, tol)
-		for _, s in ipairs(list or {}) do
-			if math.abs(s.y - y) <= tol then return true end
+		for _, height in ipairs(list or {}) do
+			if math.abs(height - y) <= tol then return true end
 		end
 		return false
 	end
@@ -1837,8 +1862,8 @@ local Levels = (function()
 			-- from the rays; a wall rises there): that is no edge to climb past.
 			local nb = g.s[ib .. ":" .. jb]
 			if nb == nil then cut[key] = true end
-			for _, s in ipairs(nb or {}) do
-				if s.y > lv.top + tol then cut[key] = true; break end
+			for _, height in ipairs(nb or {}) do
+				if height > lv.top + tol then cut[key] = true; break end
 			end
 			local t, dir = 1, nil
 			local da, db = dist(ia, ja), dist(ib, jb)
@@ -2000,12 +2025,20 @@ local Levels = (function()
 		g.i0, g.i1 = math.floor((rect.x0 - o.x) / g.cell), math.ceil((rect.x1 - o.x) / g.cell)
 		g.j0, g.j1 = math.floor((rect.z0 - o.z) / g.cell), math.ceil((rect.z1 - o.z) / g.cell)
 		-- 1. Sample the surfaces over the whole area.
-		local heights = {}
+		-- Flat boards repeat the same height thousands of times. Count exact
+		-- values (no rounding), including how often each is the top of a cell.
+		local heights, counts, highest = {}, {}, {}
 		for i = g.i0, g.i1 do
 			for j = g.j0, g.j1 do
 				local list = surfaces(o.x + i * g.cell, o.z + j * g.cell, g.fromY)
 				g.s[i .. ":" .. j] = list
-				for _, s in ipairs(list) do heights[#heights + 1] = s.y end
+				local hi = nil
+				for _, height in ipairs(list) do
+					if not counts[height] then heights[#heights + 1] = height end
+					counts[height] = (counts[height] or 0) + 1
+					if not hi or height > hi then hi = height end
+				end
+				if hi then highest[hi] = (highest[hi] or 0) + 1 end
 			end
 			yield()
 		end
@@ -2018,29 +2051,29 @@ local Levels = (function()
 			if k % 64 == 0 then yield() end
 			local last = levels[#levels]
 			if last and height - last.min <= g.tol then
-				last.ys[#last.ys + 1] = height
-				last.max, last.n = height, last.n + 1
+				last.max, last.n = height, last.n + counts[height]
 			else
-				levels[#levels + 1] = { min = height, max = height, ys = { height }, n = 1 }
+				levels[#levels + 1] = { min = height, max = height, first = k, n = counts[height] }
 			end
 		end
 		for _, lv in ipairs(levels) do
-			lv.top = lv.ys[math.floor((#lv.ys + 1) / 2)]
-			lv.ys = nil
+			-- Select the same lower median as in the full sorted sample list.
+			local k, rank = lv.first, math.floor((lv.n + 1) / 2)
+			while rank > counts[heights[k]] do
+				rank = rank - counts[heights[k]]
+				k = k + 1
+				if k % 64 == 0 then yield() end
+			end
+			lv.top = heights[k]
 		end
 		-- 3. The ground: the level that is most often the TOP surface of a cell (the
 		--    killzone board -- the TTS table under it is hit by every ray too).
-		local tops = {}
-		for _, list in pairs(g.s) do
-			yield()
-			local hi = nil
-			for _, s in ipairs(list) do
-				if hi == nil or s.y > hi then hi = s.y end
-			end
-			if hi then
-				for li, lv in ipairs(levels) do
-					if hi <= lv.max + 1e-9 then tops[li] = (tops[li] or 0) + 1; break end
-				end
+		local tops, li = {}, 1
+		for k, height in ipairs(heights) do
+			if k % 64 == 0 then yield() end
+			if highest[height] then
+				while height > levels[li].max + 1e-9 do li = li + 1 end
+				tops[li] = (tops[li] or 0) + highest[height]
 			end
 		end
 		local ground, best = o.y, 0
@@ -2087,8 +2120,8 @@ local Levels = (function()
 			local from = lv.top - toUnits(UNDER_IN)
 			local function below(x, z)
 				local y = nil
-				for _, s in ipairs(surfaces(x, z, from)) do
-					if s.y < lv.top - g.tol and isFloor(s.y, x, z) and (y == nil or s.y > y) then y = s.y end
+				for _, height in ipairs(surfaces(x, z, from)) do
+					if height < lv.top - g.tol and isFloor(height, x, z) and (y == nil or height > y) then y = height end
 				end
 				return y or ground
 			end
@@ -2136,7 +2169,7 @@ local Levels = (function()
 	end
 
 	function L.reset()
-		L.lines, L.busy, job, insigCache = nil, false, nil, {}
+		L.lines, L.busy, job = nil, false, nil
 		L.version = L.version + 1
 	end
 
@@ -2246,6 +2279,10 @@ local Levels = (function()
 			L.version = L.version + 1
 			return true
 		end
+		-- All players share one edge budget per frame.
+		local frame = Time and Time.time
+		if frame and shared.lastFrame == frame then return false end
+		shared.lastFrame = frame
 		shared.sliceStart, shared.running, shared.probes = os.clock(), true, 0
 		local ok, lines = coroutine.resume(job)
 		shared.running = false
@@ -2539,7 +2576,11 @@ local function prepare(now)
 	local sig = string.format("%d_%d_%d_%d_%d_%s_%d_%d",
 		math.floor(px / g + 0.5), math.floor(py / g + 0.5), math.floor(pz / g + 0.5),
 		usedInches, modifier, tostring(autoMode), #committedLegs, Levels.version)
-	if sig == lastSig or now < Preview.nextDraw then return end
+	if sig == lastSig then return end
+	if now < Preview.nextDraw then
+		Preview.nextPoll = Preview.nextDraw
+		return
+	end
 	lastSig = sig
 	Preview.nextDraw = now + DRAW_EVERY_N_TICKS / PREVIEW_HZ
 	local point = { x = pointer.x, y = pointer.y, z = pointer.z }
@@ -2629,10 +2670,11 @@ local function tick()
 		if coroutine.status(Preview.job) == "dead" then
 			Preview.job = nil
 			showPreview(result)
+			-- A long calculation may have used up the entire redraw interval.
+			Preview.nextPoll = math.min(Preview.nextPoll, Preview.nextDraw)
 		end
-	elseif Levels.busy and now >= Preview.nextEdge then
+	elseif Levels.busy then
 		-- The optional edge guide never competes with the live route.
-		Preview.nextEdge = now + 1 / PREVIEW_HZ
 		Levels.step()
 	end
 end

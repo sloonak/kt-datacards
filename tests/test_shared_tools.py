@@ -1390,6 +1390,47 @@ realPrint("preview ok")
     run_lua(script, "preview ok")
 
 
+def test_move_node_reuses_only_a_proven_top_within_one_leg():
+    script = sprint_terrain_script(r'''
+onLoad()
+local ruin = box("Ruin", -3, 3, 1.5, 10, 5)
+local bounds, cast = ruin.getBounds, Physics.cast
+local probes, ledge = 0, false
+Physics.cast = function(p)
+    local hits = cast(p)
+    if p.max_distance == 24 and p.direction[2] == -1 then
+        probes = probes + 1
+        -- A low ledge on the first probe must not hide the higher floor.
+        if ledge and probes == 1 then
+            for _, h in ipairs(hits) do
+                if h.hit_object == ruin then h.point.y = 2 end
+            end
+        end
+    end
+    return hits
+end
+local function check()
+    probes = 0
+    local text = aim("dash", {x = 0, y = 5, z = 2.5})
+    assert(text:find("no climbing on a Dash", 1, true), text)
+    key(0)
+    return probes
+end
+assert(check() == 1, "one hit on the highest floor is sufficient")
+ledge = true
+assert(check() == 2, "continue past a ledge")
+ledge = false
+ruin.getBounds = function() local b = bounds(); b.size.y = nil; return b end
+local full = check()
+assert(full > 2, "unknown height needs all the probes")
+ruin.getBounds = function() local b = bounds(); b.size.y = 10; return b end
+assert(check() == full, "a probe below the bounds is inconclusive")
+assert(#errors == 0, table.concat(errors, "; "))
+realPrint("tops ok")
+''')
+    run_lua(script, "tops ok")
+
+
 def test_move_node_ladder_climbs_cost_1_inch_once_per_action():
     """Universal Equipment ladders (errata 02-12) on the Move node's Move / Dash."""
     script = sprint_terrain_script(r'''
@@ -1510,6 +1551,30 @@ assert(#errors == 0, table.concat(errors, "; "))
 realPrint("ladders ok")
 ''')
     run_lua(script, "ladders ok")
+
+
+def test_move_node_weights_repeated_heights_when_projecting_edges():
+    script = sprint_terrain_script(r'''
+onLoad()
+-- A raised platform and two small variations of the board's surface.
+-- The median of all ground samples is 1, but the median of the distinct
+-- heights alone would be 1.1. Lines sit 0.2 above the chosen floor.
+box("Platform", -2, 2, 2, 6, 5, 4.7)
+box("Trim A", -2, -1.5, 1, 1.5, 1.1)
+box("Trim B", 1.5, 2, 1, 1.5, 1.2)
+pointer = {x = 0, y = 1, z = 0}
+assert(sharedStartMove({guid = "rider", color = "Red", action = "move"}))
+for i = 1, 500 do
+    if vars.KT_MOVE_EDGES_SIG then break end
+    waits[#waits]()
+end
+local edges = vars.KT_MOVE_EDGES or ""
+assert(edges:find(",1.200,", 1, true), "missing projected edge")
+assert(not edges:find(",1.300,", 1, true), "lost the repeated ground samples")
+assert(#errors == 0, table.concat(errors, "; "))
+realPrint("projection ok")
+''')
+    run_lua(script, "projection ok")
 
 
 def test_move_node_carries_an_unfinished_edge_trace_into_the_next_move():
