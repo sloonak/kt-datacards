@@ -45,7 +45,7 @@ local function newTerrain(ignore, cast, objects)
 cast, objects = cast or Physics.cast, objects or getAllObjects
 local T = { PATH_LIFTS_IN = PATH_LIFTS_IN }
 
--- A fresh lookup table for one calculation. Never cache a ray or a route.
+-- A fresh lookup table for the object properties used in one calculation.
 local function oncePerLeg(fn)
 	local key = {}
 	return function(o)
@@ -280,24 +280,102 @@ local upperBound = oncePerLeg(function(obj)
 	return ok and top or math.huge
 end)
 
+-- The horizontal casts always run. Extending or shortening a straight path
+-- often hits the same face at the same spot. Only reuse the five vertical
+-- probes for that exact entry, on the same locked piece, during a preview.
+-- Keep the last two completed previews so retracing the cursor also hits.
+local function geometry(obj)
+	if not obj.getLock() or obj.held_by_color or obj.spawning or obj.loading_custom
+		or (obj.isSmoothMoving and obj.isSmoothMoving()) then return nil end
+	local b, p, r, s = obj.getBounds(), obj.getPosition(), obj.getRotation(), obj.getScale()
+	if not (p and r and s and b and b.center and b.size and b.size.y and b.size.y > 0) then return nil end
+	return { obj = obj, state = obj.getStateId and obj.getStateId(),
+		pos = p, rot = r, scale = s, center = b.center, size = b.size }
+end
+
+local function sameVector(a, b)
+	return a and b and a.x == b.x and a.y == b.y and a.z == b.z
+end
+
+local function unchanged(a, b)
+	return a and b and a.obj == b.obj and a.state == b.state
+		and sameVector(a.pos, b.pos) and sameVector(a.rot, b.rot) and sameVector(a.scale, b.scale)
+		and sameVector(a.center, b.center) and sameVector(a.size, b.size)
+end
+
+local function previewPiece(obj, key)
+	local piece = T.pending[key]
+	if piece == nil then
+		local ok, current = pcall(geometry, obj)
+		piece = ok and current or false
+		if piece then
+			local previous = T.probes and T.probes[key]
+			if unchanged(piece, previous) then
+				piece.last, piece.older = previous.samples, previous.last
+			end
+			piece.samples = {}
+		end
+		T.pending[key] = piece
+	end
+	return piece
+end
+
+local function lookup(samples, slot, p, ux, uz)
+	local s = samples and samples[slot]
+	if s and s.ux == ux and s.uz == uz and s.x == p.x and s.z == p.z and s.y == p.y then return s end
+end
+
+-- A coroutine may span several frames. Never publish samples from a piece
+-- moved while the job was suspended, or from a cancelled calculation.
+function T.finishProbes()
+	for _, piece in pairs(T.pending) do
+		if piece then
+			local ok, current = pcall(geometry, piece.obj)
+			if not ok or not unchanged(piece, current) then return false end
+			piece.older = nil
+		end
+	end
+	T.probes, T.pending = T.pending, nil
+	return true
+end
+
 local function pathTop(obj, key, point, ux, uz, peaks)
 	if peaks then
 		-- Keep the line hit for highlighting. These pieces cost nothing to cross.
 		if isInsignificant(obj) then return point.y end
 		if peaks[key] then return peaks[key] end
 	end
+	local piece = T.pending and previewPiece(obj, key)
+	local slot
+	if piece then
+		-- Index by the entry point, then compare every input. Two entries in
+		-- the same slot can only cause a miss, never an approximate height.
+		slot = point.x + point.y + point.z
+		local hit = lookup(piece.last, slot, point, ux, uz) or lookup(piece.older, slot, point, ux, uz)
+		if hit then
+			piece.samples[slot] = hit
+			if hit.peak then peaks[key] = hit.top end
+			return hit.top
+		end
+	end
+	local ceiling = piece and (piece.center.y + piece.size.y / 2)
 	local top = nil
 	for _, k in ipairs(TOP_PROBE_STEPS_IN) do
 		local t = topOf(obj, point.x + ux * toUnits(k), point.z + uz * toUnits(k), point.y)
 		if t and (top == nil or t > top) then
 			top = t
-			if peaks and t == upperBound(obj) then
+			if peaks and t == (ceiling or upperBound(obj)) then
 				peaks[key] = t
 				break
 			end
 		end
 	end
-	return top or point.y
+	top = top or point.y
+	if piece then
+		piece.samples[slot] = {
+			x = point.x, y = point.y, z = point.z, ux = ux, uz = uz, top = top, peak = peaks[key] ~= nil }
+	end
+	return top
 end
 
 -- One corridor line a -> b at foot level. A base walks LEVEL and then climbs or
@@ -2520,11 +2598,33 @@ end
 -- ------------------------------------------------------------- update loop ---
 function Preview.invalidate()
 	Preview.job, Preview.running, T.facts = nil, false, nil
+	T.pending, T.probes = nil, nil
 	Preview.nextDraw, Preview.nextPoll = 0, 0
 	lastSig, prevRaw, prevEndPos = nil, 0, nil
 end
 
-function Preview.applyAdjust()
+-- A spawn, pickup, drop or state change may also invalidate the original
+-- open-ground shortcut. Coalesce events before the next preview or click.
+function Preview.terrainChanged(obj)
+	if phase ~= PHASE_MOVE or obj == self or obj == bridge.host or obj == catcherHelper then return end
+	if obj and (PATH_IGNORE_TYPES[obj.type] or (obj.hasTag and
+		(obj.hasTag("KTUIMini") or obj.hasTag("KT24Token") or obj.hasTag("KTSharedMoveCatcher")))) then return end
+	Preview.dirty = true
+end
+
+function Preview.applyChanges()
+	if Preview.dirty then
+		Preview.invalidate()
+		Preview.dirty = false
+		sceneObjects = getAllObjects()
+		Ladders.cache = {}
+		scanOpenings()
+		Doors.scan()
+		Ladders.scan()
+		-- A picked-up object can move again before we see its drop.
+		Rules.near = { { anywhere = true } }
+		sceneObjects = nil
+	end
 	-- Drain queued 1/2 budget presses. The key handler only ADDS to the queue
 	-- (cheapest possible), so no press is ever lost even when hit faster than the
 	-- frame rate; here we apply the whole accumulated total at once.
@@ -2586,6 +2686,7 @@ local function prepare(now)
 	local point = { x = pointer.x, y = pointer.y, z = pointer.z }
 	Preview.job = coroutine.create(function()
 		local raw, e = legPreview(point)
+		if not Preview.uncached then T.pending = {} end
 		local terrain = legTerrain(curPos, e)
 		checkpoint()
 		return { raw = raw, endpoint = e, terrain = terrain }
@@ -2656,7 +2757,7 @@ end
 
 local function tick()
 	if phase ~= PHASE_MOVE or not controlColor then return end
-	Preview.applyAdjust()
+	Preview.applyChanges()
 	local now = os.clock()
 	if now >= Preview.nextPoll then
 		Preview.nextPoll = now + 1 / PREVIEW_HZ
@@ -2669,6 +2770,13 @@ local function tick()
 		if not ok then error(result) end
 		if coroutine.status(Preview.job) == "dead" then
 			Preview.job = nil
+			if T.pending and not T.finishProbes() then
+				-- Moving geometry must not keep cancelling the preview indefinitely.
+				Preview.invalidate()
+				Preview.uncached = true
+				Rules.near = { { anywhere = true } }
+				return
+			end
 			showPreview(result)
 			-- A long calculation may have used up the entire redraw interval.
 			Preview.nextPoll = math.min(Preview.nextPoll, Preview.nextDraw)
@@ -3176,7 +3284,7 @@ end
 -- A route may be several frames behind the cursor. Discard the unfinished
 -- preview and check the live target synchronously for both left-click and 9.
 function Preview.target(pc)
-	Preview.applyAdjust()
+	Preview.applyChanges()
 	local raw, target = prevRaw, prevEndPos
 	local pointer = Player[pc] and Player[pc].getPointerPosition()
 	Preview.invalidate()
@@ -3285,6 +3393,7 @@ return {
  plus = function(pc) if phase ~= PHASE_IDLE and pc == controlColor then adjustQueue = adjustQueue + 1 end end,
  minus = function(pc) if phase ~= PHASE_IDLE and pc == controlColor then adjustQueue = adjustQueue - 1 end end,
  toggle = function(pc) if phase ~= PHASE_IDLE and pc == controlColor then toggleAutoMode(pc) end end,
+ terrainChanged = Preview.terrainChanged,
 }
 end
 
@@ -3438,6 +3547,12 @@ function KTSharedMoveUIClick(player, mouseButton, id)
  if mouseButton == "-1" or mouseButton == "-2" then rec.run(rec.session.click, color, mouseButton == "-2") end
 end
 
+function sharedTerrainChanged(obj)
+ for _, rec in pairs(byColor) do
+  if rec.session and rec.session.terrainChanged then rec.session.terrainChanged(obj) end
+ end
+end
+
 -- Host onObjectPickUp / onObjectDestroy can use these, avoiding model stubs for
 -- lifecycle events. onScriptingButtonDown can route from anywhere via color.
 function sharedObjectPickup(color, obj)
@@ -3513,10 +3628,24 @@ end
 
 function onObjectPickUp(color, obj)
     sharedObjectPickup(color, obj)
+    sharedTerrainChanged(obj)
+end
+
+function onObjectDrop(color, obj)
+    sharedTerrainChanged(obj)
+end
+
+function onObjectSpawn(obj)
+    sharedTerrainChanged(obj)
+end
+
+function onObjectStateChange(obj, oldGuid)
+    sharedTerrainChanged(obj)
 end
 
 function onObjectDestroy(obj)
     sharedObjectDestroy(obj)
+    sharedTerrainChanged(obj)
 end
 
 function onScriptingButtonDown(index, color)

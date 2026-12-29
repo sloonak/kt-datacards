@@ -1431,6 +1431,81 @@ realPrint("tops ok")
     run_lua(script, "tops ok")
 
 
+def test_move_node_caches_only_unchanged_preview_probes_and_rechecks_on_finish():
+    script = sprint_terrain_script(r'''
+onLoad()
+local ruin = box("Ruin", -3, 3, 1.5, 10, 5)
+local lookup, cast = getObjectFromGUID, Physics.cast
+local yaw, height, probes, locked = 0, 6, 0, true
+ruin.resting, ruin.locked = true, true
+ruin.getLock = function() return locked end
+ruin.getScale = function() return {x = 1, y = 1, z = 1} end
+ruin.getRotation = function() return {x = 0, y = yaw, z = 0} end
+-- The roof is below the highest part of the ruin, so one leg alone
+-- cannot prove its maximum and skip the remaining height probes.
+ruin.getBounds = function()
+    return {center = {x = 0, y = 1 + height / 2, z = 5.75}, size = {x = 6, y = height, z = 8.5}}
+end
+function getObjectFromGUID(g) return g == ruin.getGUID() and ruin or lookup(g) end
+Physics.cast = function(p)
+    if p.max_distance == 24 and p.direction[2] == -1 then probes = probes + 1 end
+    return cast(p)
+end
+local function preview(action, x, z)
+    probes = 0
+    local text = aim(action, {x = x, y = 5, z = z})
+    assert(has(text, "no climbing on a Dash"), text)
+    return probes
+end
+local cold = preview("dash", 0, 2.5)
+assert(cold > 1, "expected several roof probes")
+assert(preview(nil, 0, 2.75) < cold, "same entry points along a longer path")
+-- Rotate around the vertical axis without changing the enclosing box.
+yaw = 180
+assert(preview(nil, 0, 2.5) == cold, "rotation invalidates the samples")
+height = 8
+assert(preview(nil, 0, 2.75) == cold, "new bounds invalidate the samples")
+assert(preview(nil, 0, 2.5) < cold, "reuse the new geometry")
+assert(preview(nil, 0.005, 2.75) == cold, "nearby probes are not identical probes")
+assert(preview(nil, 0, 2.5) < cold, "retrace the previous direction")
+onObjectDrop("Red", ruin)
+assert(preview(nil, 0, 2.75) == cold, "a drop discards the old samples")
+locked = false
+assert(preview(nil, 0, 2.5) == cold, "unlocked terrain is not cached")
+locked = true
+assert(preview(nil, 0, 2.75) == cold, "no samples from the unlocked frame")
+assert(preview(nil, 0, 2.5) < cold, "cache is warm before confirming")
+probes = 0
+key(9)
+assert(probes == cold, "finish must repeat the probes against live geometry")
+assert(not placed and vars.KT_SHARED_MOVE_ACTIVE_Red == "host:rider", "Dash still cannot climb")
+assert(#errors == 0, table.concat(errors, "; "))
+realPrint("cache ok")
+''')
+    run_lua(script, "cache ok")
+
+
+def test_move_node_detects_new_terrain_during_an_open_ground_preview():
+    script = sprint_terrain_script(r'''
+onLoad()
+local at = {x = 0, y = 5, z = 2.5}
+local function blocked(text) return has(text, "no climbing on a Dash") end
+assert(not blocked(aim("dash", at)), "starts on clear ground")
+local ruin = box("Ruin", -3, 3, 1.5, 10, 5)
+onObjectSpawn(ruin)
+assert(blocked(aim(nil, at)), "new obstacle under a stationary pointer")
+boxes = {}
+onObjectDestroy(ruin)
+assert(not blocked(aim(nil, at)), "deleted obstacle")
+onObjectSpawn(box("Ruin", -3, 3, 1.5, 10, 5))
+key(9)
+assert(not placed and vars.KT_SHARED_MOVE_ACTIVE_Red == "host:rider", "new obstacle before the next tick")
+assert(#errors == 0, table.concat(errors, "; "))
+realPrint("changed terrain ok")
+''')
+    run_lua(script, "changed terrain ok")
+
+
 def test_move_node_ladder_climbs_cost_1_inch_once_per_action():
     """Universal Equipment ladders (errata 02-12) on the Move node's Move / Dash."""
     script = sprint_terrain_script(r'''
