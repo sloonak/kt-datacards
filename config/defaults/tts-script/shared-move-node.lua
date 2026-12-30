@@ -219,11 +219,13 @@ local function guidKey(obj)
 	return objectGUID(obj) or tostring(obj)
 end
 
-local function scanOpenings()
+local function scanOpenings(candidates)
+	T.openingSources = {}
 	for k in pairs(openings) do openings[k] = nil end
 	for k in pairs(openingKeys) do openingKeys[k] = nil end
-	for _, obj in ipairs(objects() or {}) do
+	for _, obj in ipairs(candidates or objects() or {}) do
 		if ktOpenAccessPoint(obj, OPENING_NAMES) then
+			T.openingSources[#T.openingSources + 1] = obj
 			local g = openingGeometry(obj)
 			if g then
 				openings[guidKey(obj)] = g
@@ -288,7 +290,8 @@ local function geometry(obj)
 	if not obj.getLock() or obj.held_by_color or obj.spawning or obj.loading_custom
 		or (obj.isSmoothMoving and obj.isSmoothMoving()) then return nil end
 	local b, p, r, s = obj.getBounds(), obj.getPosition(), obj.getRotation(), obj.getScale()
-	if not (p and r and s and b and b.center and b.size and b.size.y and b.size.y > 0) then return nil end
+	if not (p and r and s and b and b.center and type(b.center.y) == "number"
+		and b.size and type(b.size.y) == "number" and b.size.y > 0) then return nil end
 	return { obj = obj, state = obj.getStateId and obj.getStateId(),
 		pos = p, rot = r, scale = s, center = b.center, size = b.size }
 end
@@ -530,14 +533,15 @@ local Doors = (function()
 		return (url:match("(%x+)/?$") or ""):upper()
 	end
 
-	-- Door lines in world space for every listed building on the table (taken
-	-- once per move: buildings don't move during it).
-	function D.scan()
-		D.segs = {}
+	-- Re-project just the known meshes at confirmation. Their transforms
+	-- may have changed without pickup or drop events.
+	function D.scan(candidates)
+		D.segs, D.sources = {}, {}
 		local mx = (Global.getVar("KT_MOVE_DOOR_MIRROR") == false) and 1 or -1
-		for _, obj in ipairs(objects() or {}) do
+		for _, obj in ipairs(candidates or objects() or {}) do
 			if obj.getCustomObject and obj.positionToWorld then
 				local doors = MESH_DOORS[meshKey(obj) or ""]
+				if doors then D.sources[#D.sources + 1] = obj end
 				for _, d in ipairs(doors or {}) do
 					local p = obj.positionToWorld({ mx * d[1], d[5] or 0, d[2] })
 					local q = obj.positionToWorld({ mx * d[3], d[5] or 0, d[4] })
@@ -587,7 +591,7 @@ local function moveObjects() return sceneObjects or getAllObjects() end
 
 -- Only the live preview may yield. Keep the same rays and sample spacing as a
 -- click, but spread them across frames. Cap rays too on coarse clocks.
-local Preview = { slice = 0.003, maxRays = 20, nextPoll = 0, nextDraw = 0 }
+local Preview = { slice = 0.003, maxRays = 20, nextPoll = 0, nextDraw = 0, held = {} }
 local function checkpoint()
 	if Preview.running and os.clock() >= Preview.deadline then coroutine.yield() end
 end
@@ -1098,30 +1102,41 @@ local Rules = (function()
 	end
 	R.reach = reach
 
-	-- Terrain bounds near the move, taken once at move start (terrain doesn't
-	-- move during a move). A leg whose corridor (the base's reach either side)
-	-- touches none of them is open ground: the ray checks (path scan, gaps) are
-	-- skipped, which is most legs and most of the per-frame cost.
-	R.near = {}
+	-- Bounds are a preview shortcut only. Keep the last footprint by GUID so
+	-- a piece leaving the reachable area matters just as much as one entering.
+	local function footprint(ob)
+		local ok, b = pcall(function() return ob.getBounds() end)
+		if not (ok and b and b.size and b.center and b.size.x and b.size.z and b.center.x and b.center.z) then
+			return { anywhere = true }
+		end
+		local hx, hz = b.size.x * 0.5, b.size.z * 0.5
+		return { x0 = b.center.x - hx, x1 = b.center.x + hx, z0 = b.center.z - hz, z1 = b.center.z + hz }
+	end
+	local function overlaps(r, c, lim)
+		return r and (r.anywhere or (r.x0 <= c.x + lim and r.x1 >= c.x - lim
+			and r.z0 <= c.z + lim and r.z1 >= c.z - lim))
+	end
+	function R.affectsMove(ob, oldGuid)
+		-- Include the base rim, ladder reach and the extra 2" of door guides.
+		local lim = toUnits(maxInches() + 2) + math.max(halfLong(), halfWide())
+		return overlaps(R.known[oldGuid or guidKey(ob)], startPos, lim) or overlaps(footprint(ob), startPos, lim)
+	end
 	function R.scanNear(c)
-		R.near = {}
+		R.near, R.known = {}, {}
 		local lim = toUnits(40)
 		for _, ob in ipairs(moveObjects() or {}) do
-			if isPathTerrain(ob) then
-				local ok, bb = pcall(function() return ob.getBounds() end)
-				if ok and bb and bb.size and bb.center then
-					local hx, hz = bb.size.x * 0.5, bb.size.z * 0.5
-					if math.abs(bb.center.x - c.x) <= lim + hx and math.abs(bb.center.z - c.z) <= lim + hz then
-						R.near[#R.near + 1] = { x0 = bb.center.x - hx, x1 = bb.center.x + hx,
-							z0 = bb.center.z - hz, z1 = bb.center.z + hz }
-					end
-				else
-					R.near[#R.near + 1] = { anywhere = true }   -- extent unknown: no shortcut
-				end
+			local terrain = isPathTerrain(ob)
+			if terrain or Ladders.isLadder(ob) then
+				local r = footprint(ob)
+				R.known[guidKey(ob)] = r
+				if terrain and overlaps(r, c, lim) then R.near[#R.near + 1] = r end
 			end
 		end
 	end
 	function R.openGround(a, b)
+		for _, held in pairs(Preview.held) do
+			if R.affectsMove(held) then return false end
+		end
 		local m = math.max(halfLong(), halfWide()) + toUnits(0.3)
 		local dx, dz = b.x - a.x, b.z - a.z
 		for _, r in ipairs(R.near) do
@@ -1273,17 +1288,29 @@ do
 		return false
 	end
 
-	-- Ladders on the table and the features they are against: once per move.
+	-- Keep the candidates, not their positions, for the live confirmation.
 	function L.scan()
-		L.list, L.byFeature, L.cache = {}, {}, {}
+		L.sources, L.features, L.cache = {}, {}, {}
 		local all = moveObjects() or {}
 		for _, o in ipairs(all) do
-			local r = L.isLadder(o) and rect(o)
+			if L.isLadder(o) then L.sources[#L.sources + 1] = o end
+		end
+		if #L.sources > 0 then
+			for _, o in ipairs(all) do
+				if isPathTerrain(o) and not isEquipment(o) then L.features[#L.features + 1] = o end
+			end
+		end
+		L.refresh()
+	end
+	function L.refresh()
+		L.list, L.byFeature = {}, {}
+		for _, o in ipairs(L.sources) do
+			local r = rect(o)
 			if r then L.list[#L.list + 1] = r end
 		end
 		if #L.list == 0 then return end
-		for _, o in ipairs(all) do
-			local r = isPathTerrain(o) and not isEquipment(o) and rect(o)
+		for _, o in ipairs(L.features) do
+			local r = rect(o)
 			for _, lad in ipairs(r and L.list or {}) do
 				local dx = math.max(r.x0 - lad.x1, 0, lad.x0 - r.x1)
 				local dz = math.max(r.z0 - lad.z1, 0, lad.z0 - r.z1)
@@ -1486,7 +1513,7 @@ end
 -- own climb (from where the base stands before it) and drop (to the floor
 -- after it), so a barricade then a lower rubble pile 3" further is two climbs.
 local OBSTACLE_GAP_IN = 1
-local function calculateTerrain(a, b)
+local function calculateTerrain(a, b, confirming)
 	local dx, dz = b.x - a.x, b.z - a.z
 	local len = math.sqrt(dx * dx + dz * dz)
 	local result = { left = false, centre = false, right = false,
@@ -1511,7 +1538,9 @@ local function calculateTerrain(a, b)
 			end
 		end
 	end
-	local open = Rules.openGround(a, b)
+	-- A script can move a wall without a pickup/drop event. Always cast the
+	-- full corridor and gaps at the actual click, even on previously clear ground.
+	local open = not confirming and not Preview.uncached and Rules.openGround(a, b)
 	if not open then
 		probe("left", sx, sz)
 		probe("centre", 0, 0)
@@ -1760,9 +1789,9 @@ local function calculateTerrain(a, b)
 	return result
 end
 
-local function legTerrain(a, b)
+local function legTerrain(a, b, confirming)
 	T.facts = {}
-	local result = calculateTerrain(a, b)
+	local result = calculateTerrain(a, b, confirming)
 	T.facts = nil
 	return result
 end
@@ -1801,8 +1830,8 @@ local Levels = (function()
 	local MAX_PROBES   = 14
 	local COL_UNDER    = { 0.92, 0.92, 0.92 }   -- a raised level's edge, projected onto the surface below
 
-	local L = { version = 0, lines = nil, busy = false, sig = nil }
-	local job
+	local L = { version = 0, lines = nil, busy = false, sig = nil, routeFrames = 0 }
+	local job, revision
 	local shared = bridge.edges
 
 	local function yield()
@@ -2248,6 +2277,7 @@ local Levels = (function()
 
 	function L.reset()
 		L.lines, L.busy, job = nil, false, nil
+		L.sig, L.routeFrames = nil, 0
 		L.version = L.version + 1
 	end
 
@@ -2278,6 +2308,17 @@ local Levels = (function()
 		return lines
 	end
 
+	-- A rotated wall or a different state can have the same position and
+	-- bounds. Build the key only at trace start, independent of object order.
+	local function terrainKey(ob, p, b)
+		local r = ob.getRotation and ob.getRotation() or {}
+		local size = b and b.size or {}
+		local state = ob.getStateId and ob.getStateId() or -1
+		return string.format("%s:%s:%.3f,%.3f,%.3f:%.3f,%.3f,%.3f:%.3f,%.3f,%.3f",
+			guidKey(ob), tostring(state), p.x, p.y, p.z, r.x or 0, r.y or 0, r.z or 0,
+			size.x or 0, size.y or 0, size.z or 0)
+	end
+
 	-- The area to trace: the killzone board under the model (a Board / Tile at
 	-- least 12" across), else the terrain itself, within AREA_IN of the model.
 	-- Returns the rectangle and a signature of the terrain in it.
@@ -2297,14 +2338,15 @@ local Levels = (function()
 				end
 			end
 		end
-		local n, sx, sy, sz, tx0, tx1, tz0, tz1 = 0, 0, 0, 0, math.huge, -math.huge, math.huge, -math.huge
+		local pieces = {}
+		local tx0, tx1, tz0, tz1 = math.huge, -math.huge, math.huge, -math.huge
 		for _, ob in ipairs(moveObjects() or {}) do
 			if ob ~= self and isPathTerrain(ob) then
 				local pp = ob.getPosition()
 				if math.abs(pp.x - o.x) <= lim and math.abs(pp.z - o.z) <= lim
 					and (rect == nil or (pp.x >= rect.x0 and pp.x <= rect.x1 and pp.z >= rect.z0 and pp.z <= rect.z1)) then
-					n, sx, sy, sz = n + 1, sx + pp.x, sy + pp.y, sz + pp.z
 					local b = ob.getBounds and ob.getBounds()
+					pieces[#pieces + 1] = terrainKey(ob, pp, b)
 					if b and b.size then
 						tx0, tx1 = math.min(tx0, b.center.x - b.size.x / 2), math.max(tx1, b.center.x + b.size.x / 2)
 						tz0, tz1 = math.min(tz0, b.center.z - b.size.z / 2), math.max(tz1, b.center.z + b.size.z / 2)
@@ -2312,17 +2354,19 @@ local Levels = (function()
 				end
 			end
 		end
-		if n == 0 then return nil end
+		if #pieces == 0 then return nil end
 		rect = rect or { x0 = tx0, x1 = tx1, z0 = tz0, z1 = tz1 }
 		local m = toUnits(1)
 		rect = { x0 = math.max(rect.x0 - m, o.x - lim), x1 = math.min(rect.x1 + m, o.x + lim),
 		         z0 = math.max(rect.z0 - m, o.z - lim), z1 = math.min(rect.z1 + m, o.z + lim) }
-		local sig = string.format("%d:%.2f:%.2f:%.2f:%.1f:%.1f:%.1f:%.1f", n, sx, sy, sz, rect.x0, rect.x1, rect.z0, rect.z1)
-		return rect, sig
+		table.sort(pieces)
+		local bounds = string.format("%.3f:%.3f:%.3f:%.3f", rect.x0, rect.x1, rect.z0, rect.z1)
+		return rect, bounds .. "|" .. table.concat(pieces, "|")
 	end
 
 	-- At move start: use the shared trace if the terrain is unchanged, else trace.
 	function L.begin(o)
+		revision, L.routeFrames = shared.revision, 0
 		L.version = L.version + 1
 		local rect, sig = area(o)
 		if not rect then L.lines, L.busy, job = nil, false, nil; return end
@@ -2351,6 +2395,9 @@ local Levels = (function()
 	-- then only the circle is drawn).
 	function L.step()
 		if not job then return false end
+		L.routeFrames = 0
+		-- An invalidated job may still be referenced by a second player.
+		if revision ~= shared.revision then L.reset(); return false end
 		-- Another player may have finished the shared job between our frames.
 		if shared.cache and shared.cache.sig == L.sig then
 			job, L.busy, L.lines = nil, false, shared.cache.lines
@@ -2603,27 +2650,40 @@ function Preview.invalidate()
 	lastSig, prevRaw, prevEndPos = nil, 0, nil
 end
 
--- A spawn, pickup, drop or state change may also invalidate the original
--- open-ground shortcut. Coalesce events before the next preview or click.
-function Preview.terrainChanged(obj)
+-- The outline covers the board, but the live route only depends on pieces
+-- within reach. Distant events must not keep cancelling a multi-frame route.
+function Preview.terrainChanged(obj, event, oldGuid)
 	if phase ~= PHASE_MOVE or obj == self or obj == bridge.host or obj == catcherHelper then return end
-	if obj and (PATH_IGNORE_TYPES[obj.type] or (obj.hasTag and
-		(obj.hasTag("KTUIMini") or obj.hasTag("KT24Token") or obj.hasTag("KTSharedMoveCatcher")))) then return end
-	Preview.dirty = true
+	if oldGuid then Preview.held[oldGuid] = nil end
+	Preview.held[guidKey(obj)] = event == "pickup" and obj or nil
+	if Rules.affectsMove(obj, oldGuid) then
+		Preview.dirty = true
+	else
+		Preview.remote = true
+	end
+	if Levels.lines or Levels.busy then Levels.reset() end
+	-- Clear obsolete lines immediately and coalesce the expensive rebuild.
+	Preview.edgesAt = os.clock() + 0.15
 end
 
-function Preview.applyChanges()
-	if Preview.dirty then
+function Preview.applyChanges(confirming)
+	local dirty = Preview.dirty or (Preview.remote and (adjustQueue ~= 0 or confirming))
+	if dirty then
 		Preview.invalidate()
-		Preview.dirty = false
+		Preview.dirty, Preview.remote = false, false
 		sceneObjects = getAllObjects()
-		Ladders.cache = {}
 		scanOpenings()
 		Doors.scan()
 		Ladders.scan()
-		-- A picked-up object can move again before we see its drop.
-		Rules.near = { { anywhere = true } }
+		Rules.scanNear(startPos)
+		lastAreaKey = nil
 		sceneObjects = nil
+	elseif confirming and autoMode then
+		-- A click always casts against the live scene. Only the special
+		-- access rules also need geometry beyond those casts.
+		if #T.openingSources > 0 then scanOpenings(T.openingSources) end
+		if #Doors.sources > 0 then Doors.scan(Doors.sources); lastAreaKey = nil end
+		if #Ladders.sources > 0 then Ladders.refresh() end
 	end
 	-- Drain queued 1/2 budget presses. The key handler only ADDS to the queue
 	-- (cheapest possible), so no press is ever lost even when hit faster than the
@@ -2759,11 +2819,20 @@ local function tick()
 	if phase ~= PHASE_MOVE or not controlColor then return end
 	Preview.applyChanges()
 	local now = os.clock()
-	if now >= Preview.nextPoll then
+	if Preview.edgesAt and now >= Preview.edgesAt and not Preview.job and not next(Preview.held) then
+		Preview.edgesAt = nil
+		Levels.begin(startPos)
+		return
+	end
+	-- When every route takes the full redraw interval, reserve one frame
+	-- between completed routes so a moving cursor cannot starve the trace.
+	local traceDue = Levels.busy and not Preview.job and Levels.routeFrames >= 9
+	if not traceDue and now >= Preview.nextPoll then
 		Preview.nextPoll = now + 1 / PREVIEW_HZ
 		prepare(now)
 	end
 	if Preview.job then
+		if Levels.busy then Levels.routeFrames = Levels.routeFrames + 1 end
 		Preview.deadline, Preview.rays, Preview.running = os.clock() + Preview.slice, 0, true
 		local ok, result = coroutine.resume(Preview.job)
 		Preview.running = false
@@ -2773,10 +2842,10 @@ local function tick()
 			if T.pending and not T.finishProbes() then
 				-- Moving geometry must not keep cancelling the preview indefinitely.
 				Preview.invalidate()
-				Preview.uncached = true
-				Rules.near = { { anywhere = true } }
+				Preview.uncached, Preview.dirty = true, true
 				return
 			end
+			Preview.uncached = false
 			showPreview(result)
 			-- A long calculation may have used up the entire redraw interval.
 			Preview.nextPoll = math.min(Preview.nextPoll, Preview.nextDraw)
@@ -3249,8 +3318,9 @@ end
 
 local function commitLeg(rawIn, endPos)
 	if rawIn <= 1e-6 then return false end
-	local terrain = legTerrain(curPos, endPos)
+	local terrain = legTerrain(curPos, endPos, true)
 	if terrain.blocked then
+		if Rules.openGround(curPos, endPos) then Preview.dirty = true end
 		local why = {
 			wall = "Walls can't be crossed: go through an open door, breach, hatchway or doorway (or over a wall with no floor behind it).",
 			roof = "Can't move down through terrain: go around it (drop off an edge to a clear spot).",
@@ -3284,7 +3354,7 @@ end
 -- A route may be several frames behind the cursor. Discard the unfinished
 -- preview and check the live target synchronously for both left-click and 9.
 function Preview.target(pc)
-	Preview.applyChanges()
+	Preview.applyChanges(true)
 	local raw, target = prevRaw, prevEndPos
 	local pointer = Player[pc] and Player[pc].getPointerPosition()
 	Preview.invalidate()
@@ -3319,6 +3389,7 @@ local function stepBack(pc)
 	end
 	local s = table.remove(history)
 	Preview.invalidate()
+	if Preview.remote then Preview.dirty = true end
 	restoreFrom(s)
 	msg(pc, "Stepped back.", COL_LEG)
 end
@@ -3335,6 +3406,7 @@ end
 -- Key 3: switch between AUTO (terrain + enemy rules) and FREE (distance only).
 local function toggleAutoMode(pc)
 	Preview.invalidate()
+	if Preview.remote then Preview.dirty = true end
 	autoMode = not autoMode
 	if autoMode then
 		msg(pc, "Auto move: terrain costs, walls and enemy control range are applied.", COL_LEG)
@@ -3547,9 +3619,21 @@ function KTSharedMoveUIClick(player, mouseButton, id)
  if mouseButton == "-1" or mouseButton == "-2" then rec.run(rec.session.click, color, mouseButton == "-2") end
 end
 
-function sharedTerrainChanged(obj)
+function sharedTerrainChanged(obj, event, oldGuid)
+ if not obj or obj == host or PATH_IGNORE_TYPES[obj.type] then return end
+ if not next(byColor) and not edgeShared.job and not edgeShared.cache then return end
+ if obj.hasTag then
+  for _, tag in ipairs(PATH_IGNORE_TAGS) do if obj.hasTag(tag) then return end end
+ end
+ -- Retire the shared trace once, before notifying the individual sessions.
+ if edgeShared.job or edgeShared.cache then
+  edgeShared.revision = (edgeShared.revision or 0) + 1
+  edgeShared.job, edgeShared.jobSig, edgeShared.cache = nil, nil, nil
+  Global.setVar("KT_MOVE_EDGES_SIG", nil)
+  Global.setVar("KT_MOVE_EDGES", nil)
+ end
  for _, rec in pairs(byColor) do
-  if rec.session and rec.session.terrainChanged then rec.session.terrainChanged(obj) end
+  if rec.session and rec.session.terrainChanged then rec.session.terrainChanged(obj, event, oldGuid) end
  end
 end
 
@@ -3628,7 +3712,7 @@ end
 
 function onObjectPickUp(color, obj)
     sharedObjectPickup(color, obj)
-    sharedTerrainChanged(obj)
+    sharedTerrainChanged(obj, "pickup")
 end
 
 function onObjectDrop(color, obj)
@@ -3640,7 +3724,7 @@ function onObjectSpawn(obj)
 end
 
 function onObjectStateChange(obj, oldGuid)
-    sharedTerrainChanged(obj)
+    sharedTerrainChanged(obj, "state", oldGuid)
 end
 
 function onObjectDestroy(obj)

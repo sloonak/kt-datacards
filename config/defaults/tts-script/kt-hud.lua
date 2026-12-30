@@ -124,10 +124,16 @@ function ktHudWrite(id, rich)
 	local quick = twoRows and old and old.rich ~= rich and old.title == lines[1].text
 		and old.c1 == lines[1].color and old.c2 == lines[2].color
 	if quick then
+		-- Restoring an older Global UI XML leaves KTHUD_ untouched. Check
+		-- the visible text and colours too. Extra lines always start at 3.
 		local ok, owns = pcall(function()
 			return Global.getVar("KTHUD_" .. id) == old.rich
 				and Global.UI.getAttribute(id .. "_1", "active") == "true"
 				and Global.UI.getAttribute(id .. "_2", "active") == "true"
+				and Global.UI.getAttribute(id .. "_3", "active") == "false"
+				and Global.UI.getValue(id .. "_1") == old.title
+				and Global.UI.getAttribute(id .. "_1", "color") == old.c1
+				and Global.UI.getAttribute(id .. "_2", "color") == old.c2
 		end)
 		quick = ok and owns
 	end

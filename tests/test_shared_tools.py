@@ -1506,6 +1506,114 @@ realPrint("changed terrain ok")
     run_lua(script, "changed terrain ok")
 
 
+def test_move_node_keeps_open_ground_fast_after_distant_events():
+    script = sprint_terrain_script(r'''
+onLoad()
+local cast, scans = Physics.cast, 0
+Physics.cast = function(p)
+    -- Count horizontal path probes and gap checks, ignoring background edge tracing.
+    if (p.direction.y or p.direction[2]) == 0 or p.max_distance == 40 then scans = scans + 1 end
+    return cast(p)
+end
+aim("move", {x = 0, y = 1, z = 3})
+local distant = box("Crate", 25, 26, 25, 26, 4)
+onObjectSpawn(distant)
+aim(nil, {x = 0, y = 1, z = 3.5})
+boxes = {}
+onObjectDestroy(distant)
+aim(nil, {x = 0, y = 1, z = 4})
+assert(scans == 0, "distant objects triggered " .. scans .. " extra path probes on open ground")
+assert(#errors == 0, table.concat(errors, "; "))
+realPrint("distant terrain ok")
+''')
+    run_lua(script, "distant terrain ok")
+
+
+def test_move_node_finishes_a_pending_preview_during_distant_events():
+    script = sprint_terrain_script(r'''
+onLoad()
+box("Ruin", -3, 3, 1.5, 10, 5)
+pointer = {x = 0, y = 5, z = 2.5}
+assert(sharedStartMove({guid = "rider", color = "Red", action = "dash"}))
+local distant
+for i = 1, 30 do
+    if i % 2 == 1 then
+        distant = box("Crate", 25, 26, 25, 26, 4)
+        onObjectSpawn(distant)
+    else
+        table.remove(boxes)
+        onObjectDestroy(distant)
+    end
+    waits[#waits]()
+    if has(hud.ktmove_txt_Red or "", "no climbing on a Dash") then break end
+end
+assert(has(hud.ktmove_txt_Red or "", "no climbing on a Dash"), "distant events must not starve a pending preview")
+assert(#errors == 0, table.concat(errors, "; "))
+realPrint("distant events ok")
+''')
+    run_lua(script, "distant events ok")
+
+
+def test_move_node_clears_obsolete_door_and_edge_guides_after_removal():
+    script = sprint_terrain_script(r'''
+onLoad()
+local hold = box("Stronghold", -2, 2, 2, 6, 5, 4.7)
+hold.getCustomObject = function() return {mesh = "https://x/AD671DAAEC50D82C1A73515931A59AADFE3AB5A2/"} end
+hold.positionToWorld = function(p) return {x = (p[1] or p.x) + 0.9, y = 1 + (p[2] or p.y), z = (p[3] or p.z) + 6.4} end
+pointer = {x = 0, y = 1, z = 0}
+assert(sharedStartMove({guid = "rider", color = "Red", action = "move"}))
+local area = {}
+local function noop() end
+helpers[1]({setLock = noop, setColorTint = noop, setName = noop, setMemo = noop, addTag = noop,
+    setPosition = noop, UI = {setXml = noop}, getPosition = rider.getPosition,
+    setVectorLines = function(lines) area = lines end})
+for i = 1, 500 do
+    waits[#waits]()
+    if #area >= 3 then break end
+end
+assert(#area >= 3, "circle, door and projected edge")
+boxes = {}
+onObjectDestroy(hold)
+for i = 1, 30 do waits[#waits]() end
+assert(#area == 1, "only the reach circle should remain")
+assert(#errors == 0, table.concat(errors, "; "))
+realPrint("guides ok")
+''')
+    run_lua(script, "guides ok")
+
+
+def test_move_node_rechecks_scripted_terrain_changes_before_click_and_finish():
+    script = sprint_terrain_script(r'''
+onLoad()
+local door = box("Closed door", 17, 23, 1.5, 1.7, 4)
+local b, bounds = boxes[1], door.getBounds
+door.getPosition = function() return {x = b.x0 + 3, y = 1, z = 1.6} end
+door.getBounds = function()
+    local bb = bounds()
+    bb.center.x = b.x0 + 3
+    return bb
+end
+local function start(action)
+    b.x0, b.x1 = 17, 23
+    local text = aim(action, {x = 0, y = 1, z = 2.5})
+    assert(has(text, '2.5"') and not has(text, "blocked by a wall"), text)
+    -- A script can reposition the door without any pickup/drop or state event.
+    b.x0, b.x1 = -3, 3
+end
+start("move")
+click()
+-- Right-click cancels only with no committed leg; otherwise it undoes one.
+KTSharedMoveCatcherClick(rider, "Red", true)
+assert(not placed and (vars.KT_SHARED_MOVE_ACTIVE_Red or "") == "", "a click must not commit through a moved door")
+start("dash")
+key(9)
+assert(not placed and vars.KT_SHARED_MOVE_ACTIVE_Red == "host:rider", "9 must not finish through a moved door")
+assert(#errors == 0, table.concat(errors, "; "))
+realPrint("scripted door ok")
+''')
+    run_lua(script, "scripted door ok")
+
+
 def test_move_node_ladder_climbs_cost_1_inch_once_per_action():
     """Universal Equipment ladders (errata 02-12) on the Move node's Move / Dash."""
     script = sprint_terrain_script(r'''
@@ -1626,6 +1734,45 @@ assert(#errors == 0, table.concat(errors, "; "))
 realPrint("ladders ok")
 ''')
     run_lua(script, "ladders ok")
+
+
+def test_move_node_advances_edges_during_continuous_expensive_previews():
+    script = sprint_terrain_script(r'''
+onLoad()
+-- A ledge below the top of the mesh needs all five height samples per hit.
+local ruin = box("Ruin", -3, 3, 1.5, 2, 3)
+local bounds = ruin.getBounds
+ruin.getBounds = function()
+    local b = bounds()
+    b.size.y = b.size.y + 2
+    return b
+end
+local cast, calls, grid = Physics.cast, 0, 0
+Physics.cast = function(p)
+    calls = calls + 1
+    -- Grid samples start 30 inches above the operative. Route rays start lower.
+    if p.origin.y == 31 then grid = grid + 1 end
+    return cast(p)
+end
+assert(sharedStartMove({guid = "rider", color = "Red", action = "move"}))
+local edges, previews = 0, 0
+for i = 1, 72 do
+    pointer = {x = (i % 17 - 8) * 0.1, y = 1, z = 5.8}
+    calls, grid = 0, 0
+    local previous = drawn
+    waits[#waits]()
+    if drawn ~= previous then previews = previews + 1 end
+    if grid > 0 then
+        edges = edges + 1
+        assert(grid == calls and calls <= 14, "edge and route work must use separate frames")
+    end
+    assert(calls <= 20, "preview exceeded its frame budget")
+end
+assert(edges >= 3 and previews >= 5, "starvation: edges=" .. edges .. " previews=" .. previews)
+assert(#errors == 0, table.concat(errors, "; "))
+realPrint("continuous preview ok")
+''')
+    run_lua(script, "continuous preview ok")
 
 
 def test_move_node_weights_repeated_heights_when_projecting_edges():
@@ -1827,6 +1974,7 @@ def test_move_hud_updates_only_the_distance_and_restores_hidden_rows():
 local values, attrs, vars, writes = {}, {}, {}, 0
 Global = {UI = {
     setValue = function(id, v) values[id] = v; writes = writes + 1 end,
+    getValue = function(id) return values[id] end,
     setAttribute = function(id, k, v) attrs[id .. "." .. k] = v; writes = writes + 1 end,
     getAttribute = function(id, k) return attrs[id .. "." .. k] end,
 }, setVar = function(k, v) vars[k] = v end, getVar = function(k) return vars[k] end}
@@ -1842,6 +1990,21 @@ ktHudWrite(id, 'Reposition\n3.0" / 6"\n- blocked by a wall')
 assert(attrs[id .. "_3.active"] == "true", "warning shown")
 ktHudWrite(id, 'Reposition\n2.0" / 6"')
 assert(attrs[id .. "_3.active"] == "false", "warning cleared")
+-- Another panel can restore an older Global UI snapshot while KTHUD_ still
+-- holds our last message. Both visible rows may still be active.
+ktHudWrite(id, 'Dash\n0.1" / 3"')
+values[id .. "_1"] = "Reposition"
+ktHudWrite(id, 'Dash\n0.2" / 3"')
+assert(values[id .. "_1"] == "Dash", "stale action replaced")
+attrs[id .. "_3.active"], values[id .. "_3"] = "true", "- blocked by a wall"
+ktHudWrite(id, 'Dash\n0.3" / 3"')
+assert(attrs[id .. "_3.active"] == "false" and values[id .. "_3"] == " ", "stale warning cleared")
+attrs[id .. "_2.color"] = "#FF9F1A"
+ktHudWrite(id, 'Dash\n0.4" / 3"')
+assert(attrs[id .. "_2.color"] == "#FFFFFF", "distance colour restored")
+writes = 0
+ktHudWrite(id, 'Dash\n0.5" / 3"')
+assert(writes == 1 and values[id .. "_2"] == '0.5" / 3"', "distance only after recovery")
 print("hud writes ok")
 ''', "hud writes ok")
 
