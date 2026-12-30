@@ -36,11 +36,41 @@ local PATH_LIFTS_IN   = { 0.1, 0.5 }   -- foot-level ray heights (0.5: some Tomb
 local TOP_PROBE_IN    = 12      -- look for a hit terrain's top from this far above
 local OPENING_NAMES   = { "open door", "breached wall", "open hatchway" }
 local WALL_NAMES      = { "closed door", "breachable wall", "closed hatchway", "hatchway closed" }
+local ACCESS_NAMES = {}
+for _, names in ipairs({ OPENING_NAMES, WALL_NAMES }) do
+	for _, name in ipairs(names) do ACCESS_NAMES[#ACCESS_NAMES + 1] = name end
+end
 local PATH_IGNORE_TYPES = { Scripting = true, Surface = true, Hand = true, Card = true, Deck = true,
                             Dice = true, Tile = true }
 local PATH_IGNORE_TAGS  = { "KTUIMini", "KTUI_ToolActive", "KT24Token", "KT_Objective", "KTMoveCatcher", "KTSprintCatcher", "KTSharedMoveCatcher" }
 local PATH_BOARD_MIN_SIDE = 12  -- Board-type objects this wide are mats/boards, not terrain
 local CLIMB_IGNORE_IN = 0.25    -- rises under this are no climb (and no door crossing)
+
+-- Events and ray hits must agree on which pieces are tokens.
+local function hasIgnoredPathTag(obj)
+	if obj.hasTag then
+		for _, tag in ipairs(PATH_IGNORE_TAGS) do
+			if obj.hasTag(tag) then return true end
+		end
+	end
+	for _, tag in ipairs(obj.getTags and obj.getTags() or {}) do
+		if tostring(tag):find("KTUIToken", 1, true) == 1 then return true end
+	end
+	return false
+end
+
+local function isBoardSize(obj)
+	local ok, b = pcall(obj.getBoundsNormalized)
+	return ok and b and math.min(b.size.x, b.size.z) >= PATH_BOARD_MIN_SIDE
+end
+
+local function isLadderObject(o)
+	if not (o and o.getName) then return false end
+	local name = ktTerrainName(o)
+	local desc = o.getDescription and ktPlainText(o.getDescription()):gsub("^%s+", "") or ""
+	return name:sub(1, 6) == "ladder" or desc:sub(1, 6) == "ladder"
+end
+
 local function newTerrain(ignore, cast, objects)
 cast, objects = cast or Physics.cast, objects or getAllObjects
 local T = { PATH_LIFTS_IN = PATH_LIFTS_IN }
@@ -65,17 +95,8 @@ local function toUnits(inches) return inches end
 local function isPathTerrain(obj)
 	if obj == nil or ignore(obj) then return false end
 	if PATH_IGNORE_TYPES[obj.type] then return false end
-	if obj.type == "Board" then
-		local ok, b = pcall(obj.getBoundsNormalized)
-		if ok and b and math.min(b.size.x, b.size.z) >= PATH_BOARD_MIN_SIDE then return false end
-	end
-	for _, tag in ipairs(PATH_IGNORE_TAGS) do
-		if obj.hasTag(tag) then return false end
-	end
-	for _, tag in ipairs(obj.getTags() or {}) do
-		if tostring(tag):find("KTUIToken", 1, true) == 1 then return false end
-	end
-	return true
+	if obj.type == "Board" and isBoardSize(obj) then return false end
+	return not hasIgnoredPathTag(obj)
 end
 isPathTerrain = oncePerLeg(isPathTerrain)
 
@@ -211,7 +232,7 @@ local function openingGeometry(obj)
 	return g
 end
 
--- Open access points on the table, found once per move (beginMove):
+-- Keep both states as candidates: a script can reopen a door without an event.
 -- { [guid] = geometry }; openingKeys[guid] marks ray hits to leave to them.
 local openings, openingKeys = {}, {}
 T.openings, T.openingKeys = openings, openingKeys
@@ -224,7 +245,7 @@ local function scanOpenings(candidates)
 	for k in pairs(openings) do openings[k] = nil end
 	for k in pairs(openingKeys) do openingKeys[k] = nil end
 	for _, obj in ipairs(candidates or objects() or {}) do
-		if ktOpenAccessPoint(obj, OPENING_NAMES) then
+		if candidates or ktOpenAccessPoint(obj, ACCESS_NAMES) then
 			T.openingSources[#T.openingSources + 1] = obj
 			local g = openingGeometry(obj)
 			if g then
@@ -443,8 +464,7 @@ local function isFloor(obj)
 	if obj == nil then return true end
 	if not FLOOR_TYPES[obj.type] then return false end
 	if obj.type == "Surface" then return true end
-	local ok, b = pcall(obj.getBoundsNormalized)
-	return ok and b and math.min(b.size.x, b.size.z) >= PATH_BOARD_MIN_SIDE
+	return isBoardSize(obj)
 end
 isFloor = oncePerLeg(isFloor)
 
@@ -1014,9 +1034,7 @@ function Ladders.isLadder(o)
 	if not (o and o.getName) then return false end
 	local hit = Ladders.cache[o]
 	if hit == nil then
-		local name = ktTerrainName(o)
-		local desc = o.getDescription and ktPlainText(o.getDescription()):gsub("^%s+", "") or ""
-		hit = name:sub(1, 6) == "ladder" or desc:sub(1, 6) == "ladder"
+		hit = isLadderObject(o)
 		Ladders.cache[o] = hit
 	end
 	return hit
@@ -1121,15 +1139,34 @@ local Rules = (function()
 		local lim = toUnits(maxInches() + 2) + math.max(halfLong(), halfWide())
 		return overlaps(R.known[oldGuid or guidKey(ob)], startPos, lim) or overlaps(footprint(ob), startPos, lim)
 	end
+	-- A floor section can hide a gap at its edge. A straight leg with both
+	-- ends inside the same flat rectangle cannot cross that section's edge.
+	-- Test in board coordinates so a rotated board's outer corners stay out.
+	local function floorInterior(ob, r)
+		local rot = ob.getRotation and ob.getRotation()
+		-- TTS reports tiny nonzero angles even on locked, level mats.
+		local function tilted(deg) return math.abs((deg + 90) % 180 - 90) > 0.001 end
+		if not rot or tilted(rot.x) or tilted(rot.z) then return nil end
+		local size = ob.getBoundsNormalized().size
+		local frame = { x = (r.x0 + r.x1) / 2, z = (r.z0 + r.z1) / 2, h = math.rad(rot.y) }
+		return function(p)
+			local u, v = toLocalFrame(frame, p.x, p.z)
+			return math.abs(u) <= size.x / 2 and math.abs(v) <= size.z / 2
+		end
+	end
 	function R.scanNear(c)
 		R.near, R.known = {}, {}
 		local lim = toUnits(40)
 		for _, ob in ipairs(moveObjects() or {}) do
 			local terrain = isPathTerrain(ob)
-			if terrain or Ladders.isLadder(ob) then
+			local floor = (ob.type == "Board" or ob.type == "Tile") and isFloor(ob)
+			if terrain or floor or Ladders.isLadder(ob) then
 				local r = footprint(ob)
 				R.known[guidKey(ob)] = r
-				if terrain and overlaps(r, c, lim) then R.near[#R.near + 1] = r end
+				if (terrain or floor) and overlaps(r, c, lim) then
+					if floor and not r.anywhere then r.inside = floorInterior(ob, r) end
+					R.near[#R.near + 1] = r
+				end
 			end
 		end
 	end
@@ -1137,10 +1174,11 @@ local Rules = (function()
 		for _, held in pairs(Preview.held) do
 			if R.affectsMove(held) then return false end
 		end
-		local m = math.max(halfLong(), halfWide()) + toUnits(0.3)
+		local margin = math.max(halfLong(), halfWide()) + toUnits(0.3)
 		local dx, dz = b.x - a.x, b.z - a.z
 		for _, r in ipairs(R.near) do
 			if r.anywhere then return false end
+			local m = r.inside and 0 or margin   -- gap probes follow the centre line
 			local t0, t1, hit = 0, 1, true
 			for _, ax in ipairs({ { a.x, dx, r.x0 - m, r.x1 + m }, { a.z, dz, r.z0 - m, r.z1 + m } }) do
 				local p, d, lo, hi = ax[1], ax[2], ax[3], ax[4]
@@ -1153,7 +1191,7 @@ local Rules = (function()
 					if t0 > t1 then hit = false; break end
 				end
 			end
-			if hit then return false end
+			if hit and not (r.inside and r.inside(a) and r.inside(b)) then return false end
 		end
 		return true
 	end
@@ -2652,22 +2690,36 @@ end
 
 -- The outline covers the board, but the live route only depends on pieces
 -- within reach. Distant events must not keep cancelling a multi-frame route.
-function Preview.terrainChanged(obj, event, oldGuid)
+function Preview.terrainChanged(obj, event, oldGuid, ignored)
 	if phase ~= PHASE_MOVE or obj == self or obj == bridge.host or obj == catcherHelper then return end
-	if oldGuid then Preview.held[oldGuid] = nil end
-	Preview.held[guidKey(obj)] = event == "pickup" and obj or nil
+	local key = guidKey(obj)
+	local previous = oldGuid or key
+	-- A held piece can change state or acquire an ignored tag before drop.
+	if ignored and not (Preview.held[previous] or Preview.held[key] or Rules.known[previous]) then return end
+	Preview.held[previous] = nil
+	Preview.held[key] = not ignored and event == "pickup" and obj or nil
 	if Rules.affectsMove(obj, oldGuid) then
 		Preview.dirty = true
 	else
 		Preview.remote = true
+		-- A click won't rescan distant pieces. Retire obsolete references
+		-- before reprojecting the special geometry at confirmation.
+		if event == "destroy" or oldGuid then
+			for _, sources in ipairs({ T.openingSources, Doors.sources, Ladders.sources, Ladders.features }) do
+				for i = #sources, 1, -1 do
+					if sources[i] == obj or (oldGuid and guidKey(sources[i]) == oldGuid) then table.remove(sources, i) end
+				end
+			end
+		end
 	end
 	if Levels.lines or Levels.busy then Levels.reset() end
 	-- Clear obsolete lines immediately and coalesce the expensive rebuild.
 	Preview.edgesAt = os.clock() + 0.15
+	return true
 end
 
 function Preview.applyChanges(confirming)
-	local dirty = Preview.dirty or (Preview.remote and (adjustQueue ~= 0 or confirming))
+	local dirty = Preview.dirty or (Preview.remote and adjustQueue ~= 0)
 	if dirty then
 		Preview.invalidate()
 		Preview.dirty, Preview.remote = false, false
@@ -2681,9 +2733,9 @@ function Preview.applyChanges(confirming)
 	elseif confirming and autoMode then
 		-- A click always casts against the live scene. Only the special
 		-- access rules also need geometry beyond those casts.
-		if #T.openingSources > 0 then scanOpenings(T.openingSources) end
-		if #Doors.sources > 0 then Doors.scan(Doors.sources); lastAreaKey = nil end
-		if #Ladders.sources > 0 then Ladders.refresh() end
+		if #T.openingSources > 0 or next(openings) then scanOpenings(T.openingSources) end
+		if #Doors.sources > 0 or #Doors.segs > 0 then Doors.scan(Doors.sources); lastAreaKey = nil end
+		if #Ladders.sources > 0 or #Ladders.list > 0 then Ladders.refresh() end
 	end
 	-- Drain queued 1/2 budget presses. The key handler only ADDS to the queue
 	-- (cheapest possible), so no press is ever lost even when hit faster than the
@@ -3319,8 +3371,11 @@ end
 local function commitLeg(rawIn, endPos)
 	if rawIn <= 1e-6 then return false end
 	local terrain = legTerrain(curPos, endPos, true)
+	-- A live cast can expose a silent move even on an allowed climb.
+	-- Repair the next preview after refusal or undo as well as a normal step.
+	if (terrain.blocked or terrain.left or terrain.centre or terrain.right or terrain.penalty > 0 or terrain.jumps > 0)
+		and Rules.openGround(curPos, endPos) then Preview.dirty = true end
 	if terrain.blocked then
-		if Rules.openGround(curPos, endPos) then Preview.dirty = true end
 		local why = {
 			wall = "Walls can't be crossed: go through an open door, breach, hatchway or doorway (or over a wall with no floor behind it).",
 			roof = "Can't move down through terrain: go around it (drop off an edge to a clear spot).",
@@ -3620,20 +3675,24 @@ function KTSharedMoveUIClick(player, mouseButton, id)
 end
 
 function sharedTerrainChanged(obj, event, oldGuid)
- if not obj or obj == host or PATH_IGNORE_TYPES[obj.type] then return end
+ if not obj or obj == host then return end
  if not next(byColor) and not edgeShared.job and not edgeShared.cache then return end
- if obj.hasTag then
-  for _, tag in ipairs(PATH_IGNORE_TAGS) do if obj.hasTag(tag) then return end end
+ -- Floors and ladders participate in movement even when ignored by path rays.
+ local ignored = (PATH_IGNORE_TYPES[obj.type] or hasIgnoredPathTag(obj))
+  and not ((obj.type == "Tile" or obj.type == "Board") and isBoardSize(obj))
+  and not isLadderObject(obj)
+ local changed = not ignored
+ for _, rec in pairs(byColor) do
+  if rec.session and rec.session.terrainChanged and rec.session.terrainChanged(obj, event, oldGuid, ignored) then
+   changed = true
+  end
  end
- -- Retire the shared trace once, before notifying the individual sessions.
- if edgeShared.job or edgeShared.cache then
+ -- Retire the shared trace once, even when multiple sessions see the change.
+ if changed and (edgeShared.job or edgeShared.cache) then
   edgeShared.revision = (edgeShared.revision or 0) + 1
   edgeShared.job, edgeShared.jobSig, edgeShared.cache = nil, nil, nil
   Global.setVar("KT_MOVE_EDGES_SIG", nil)
   Global.setVar("KT_MOVE_EDGES", nil)
- end
- for _, rec in pairs(byColor) do
-  if rec.session and rec.session.terrainChanged then rec.session.terrainChanged(obj, event, oldGuid) end
  end
 end
 
@@ -3729,7 +3788,7 @@ end
 
 function onObjectDestroy(obj)
     sharedObjectDestroy(obj)
-    sharedTerrainChanged(obj)
+    sharedTerrainChanged(obj, "destroy")
 end
 
 function onScriptingButtonDown(index, color)

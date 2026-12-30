@@ -239,6 +239,11 @@ end
 local ktHudReady = {}
 local ktHudSent = {}
 
+local function ktHudShown(id)
+	local ok, shown = pcall(function() return Global.getVar("KTHUD_" .. id) end)
+	if ok and type(shown) == "string" then return shown end
+end
+
 -- The {TYPE} / {TEXT} / {NOTES} text of a callout.
 function ktHudFormat(color, kind, text, notes)
 	local lines = {}
@@ -278,30 +283,33 @@ function ktHud(color, callout)
 		if shared then created = ktHudEnsure() else created = ktTipEnsure() end
 		ktHudReady[shared] = true
 	end
-	-- Readouts (no seconds) run every tick: only send a changed text. Timed
-	-- callouts are always sent (another script may have used the row since).
-	if callout.seconds or ktHudSent[id] ~= text then
+	-- A hint from another script can hide the readout without changing
+	-- ktHudSent here. Restore the same distance only once both rows are free.
+	local other = ktHudRow(color, not shared)
+	if callout.seconds or ktHudSent[id] ~= text
+		or (shared and ktHudShown(id) == "" and (ktHudShown(other) or "") == "") then
 		ktHudSent[id] = text
 		ktHudSet(id, text)
 		-- The private and the shared row sit in the same place: the newest
 		-- message replaces whatever that player's other row shows (no overlap).
-		local other = ktHudRow(color, not shared)
-		local okOther, otherShown = pcall(function() return Global.getVar("KTHUD_" .. other) end)
-		if okOther and type(otherShown) == "string" and otherShown ~= "" then
-			ktHudSent[other] = nil
+		if (ktHudShown(other) or "") ~= "" then
+			if shared then ktHudSent[other] = nil end
 			ktHudWrite(other, nil)
 		end
-		-- A new panel's XML loads a few frames later: send the text again then.
+		-- A new panel's XML loads a few frames later. A different script
+		-- may have replaced our message in the meantime.
 		if created then
-			Wait.frames(function() if ktHudSent[id] == text then ktHudSet(id, text) end end, 5)
+			Wait.frames(function()
+				local shown = ktHudShown(id)
+				if ktHudSent[id] == text and (not shown or shown == text) then ktHudSet(id, text) end
+			end, 5)
 		end
 	end
 	if callout.seconds then
 		-- Only cleared while the row still shows it: a readout or a newer
 		-- callout that replaced it is left alone.
 		Wait.time(function()
-			local ok, shown = pcall(function() return Global.getVar("KTHUD_" .. id) end)
-			if ok and shown == text then ktHudHide(color, shared) end
+			if ktHudShown(id) == text then ktHudHide(color, shared) end
 		end, callout.seconds)
 	end
 end
