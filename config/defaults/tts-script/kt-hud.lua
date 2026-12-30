@@ -120,9 +120,10 @@ function ktHudWrite(id, rich)
 	end
 	-- Only change the distance if the same two-line display is still ours.
 	local old = moveHudRows[id]
-	local twoRows = #lines == 2 and id:find("ktmove_txt_", 1, true) == 1
-	local quick = twoRows and old and old.rich ~= rich and old.title == lines[1].text
-		and old.c1 == lines[1].color and old.c2 == lines[2].color
+	local shared = id:find("ktmove_txt_", 1, true) == 1
+	local quick = shared and #lines == 2 and old and #old.lines == 2 and old.rich ~= rich
+		and old.lines[1].text == lines[1].text and old.lines[1].color == lines[1].color
+		and old.lines[2].color == lines[2].color
 	if quick then
 		-- Restoring an older Global UI XML leaves KTHUD_ untouched. Check
 		-- the visible text and colours too. Extra lines always start at 3.
@@ -131,9 +132,9 @@ function ktHudWrite(id, rich)
 				and Global.UI.getAttribute(id .. "_1", "active") == "true"
 				and Global.UI.getAttribute(id .. "_2", "active") == "true"
 				and Global.UI.getAttribute(id .. "_3", "active") == "false"
-				and Global.UI.getValue(id .. "_1") == old.title
-				and Global.UI.getAttribute(id .. "_1", "color") == old.c1
-				and Global.UI.getAttribute(id .. "_2", "color") == old.c2
+				and Global.UI.getValue(id .. "_1") == old.lines[1].text
+				and Global.UI.getAttribute(id .. "_1", "color") == old.lines[1].color
+				and Global.UI.getAttribute(id .. "_2", "color") == old.lines[2].color
 		end)
 		quick = ok and owns
 	end
@@ -153,9 +154,10 @@ function ktHudWrite(id, rich)
 			end
 		end
 	end)
-	if wrote and twoRows then
-		moveHudRows[id] = { rich = rich, title = lines[1].text, c1 = lines[1].color, c2 = lines[2].color }
+	if wrote and shared and #lines > 0 then
+		moveHudRows[id] = { rich = rich, lines = lines }
 	end
+	return wrote
 end
 
 local function ktHudPanel(panelId, version, rowPrefix, private)
@@ -224,10 +226,6 @@ local function ktTipEnsure()
 	return ktHudEnsurePanel("kttip_hud", KT_TIP_VERSION .. " kttip_hud_v3", "kttip_txt_", true)
 end
 
-local function ktHudSet(id, text)
-	ktHudWrite(id, text)
-end
-
 local function ktHudRow(color, shared)
 	return (shared and "ktmove_txt_" or "kttip_txt_") .. color
 end
@@ -238,10 +236,84 @@ end
 -- avoided too.
 local ktHudReady = {}
 local ktHudSent = {}
+local ktHudPending = {}
 
 local function ktHudShown(id)
 	local ok, shown = pcall(function() return Global.getVar("KTHUD_" .. id) end)
 	if ok and type(shown) == "string" then return shown end
+end
+
+local function ktHudCurrent(id, message)
+	return ktHudSent[id] == message and
+		(not message.seq or Global.getVar("KTHUD_SEQ_" .. id) == message.seq)
+end
+
+-- A newer message can have exactly the same text, even in a different
+-- script. Give each delivery a per-row number shared by the scripts.
+local function ktHudSend(id, text, seconds, created)
+	local key = "KTHUD_SEQ_" .. id
+	local ok, seq = pcall(function()
+		local nextSeq = (tonumber(Global.getVar(key)) or 0) + 1
+		Global.setVar(key, nextSeq)
+		return nextSeq
+	end)
+	local message = { text = text, timed = seconds, seq = ok and seq or nil }
+	ktHudSent[id] = message
+	local wrote = ktHudWrite(id, text)
+	if not wrote and not created and not ktHudPending[id] then
+		-- An XML replacement can remove a whole panel between two writes.
+		if id:find("ktmove_txt_", 1, true) == 1 then created = ktHudEnsure() else created = ktTipEnsure() end
+	end
+	if created and not ktHudPending[id] then
+		-- XML takes a few frames to load. Reapply the latest message only
+		-- if this script still owns the row and the action was not cancelled.
+		ktHudPending[id] = true
+		Wait.frames(function()
+			ktHudPending[id] = nil
+			local latest, shown = ktHudSent[id], ktHudShown(id)
+			if latest and ktHudCurrent(id, latest) and (not shown or shown == latest.text) then
+				ktHudWrite(id, latest.text)
+			end
+		end, 5)
+	end
+	return message
+end
+
+-- Global UI XML can be restored without touching the shared string. The
+-- visible rows form a prefix, so only check through the first unused line.
+local function ktHudMatches(id, text)
+	local row = moveHudRows[id]
+	if not row then return false, true end
+	if row.rich ~= text then return false end
+	local ui = Global.UI
+	if not ui.getAttribute or not ui.getValue then return true end
+	for i = 1, KT_HUD_LINES do
+		local key, line = id .. "_" .. i, row.lines[i]
+		local active = ui.getAttribute(key, "active")
+		if not active or active == "" then return false, true end
+		if not line then return active == "false" end
+		if active ~= "true" or ui.getValue(key) ~= line.text
+			or ui.getAttribute(key, "color") ~= line.color then return false end
+	end
+	return true
+end
+
+-- Repair a hidden readout without taking the row from a newer message.
+function ktHudRefresh(color)
+	local id = ktHudRow(color, true)
+	local message = ktHudSent[id]
+	if not message or message.timed or ktHudPending[id] then return end
+	local text = message.text
+	local shown = ktHudShown(id)
+	local created = false
+	if shown == text then
+		local ok, matches, missing = pcall(ktHudMatches, id, text)
+		if ok and matches then return end
+		if not ok or missing then created = ktHudEnsure() end
+	elseif shown ~= "" then
+		return
+	end
+	if (ktHudShown(ktHudRow(color, false)) or "") == "" then ktHudSend(id, text, nil, created) end
 end
 
 -- The {TYPE} / {TEXT} / {NOTES} text of a callout.
@@ -283,33 +355,24 @@ function ktHud(color, callout)
 		if shared then created = ktHudEnsure() else created = ktTipEnsure() end
 		ktHudReady[shared] = true
 	end
-	-- A hint from another script can hide the readout without changing
-	-- ktHudSent here. Restore the same distance only once both rows are free.
+	local last = ktHudSent[id]
+	if not callout.seconds and last and not last.timed and last.text == text then
+		if shared then ktHudRefresh(color) end
+		return
+	end
 	local other = ktHudRow(color, not shared)
-	if callout.seconds or ktHudSent[id] ~= text
-		or (shared and ktHudShown(id) == "" and (ktHudShown(other) or "") == "") then
-		ktHudSent[id] = text
-		ktHudSet(id, text)
-		-- The private and the shared row sit in the same place: the newest
-		-- message replaces whatever that player's other row shows (no overlap).
-		if (ktHudShown(other) or "") ~= "" then
-			if shared then ktHudSent[other] = nil end
-			ktHudWrite(other, nil)
-		end
-		-- A new panel's XML loads a few frames later. A different script
-		-- may have replaced our message in the meantime.
-		if created then
-			Wait.frames(function()
-				local shown = ktHudShown(id)
-				if ktHudSent[id] == text and (not shown or shown == text) then ktHudSet(id, text) end
-			end, 5)
-		end
+	local message = ktHudSend(id, text, callout.seconds, created)
+	-- The private and the shared row sit in the same place: the newest
+	-- message replaces whatever that player's other row shows (no overlap).
+	if (ktHudShown(other) or "") ~= "" then
+		if shared then ktHudSent[other] = nil end
+		ktHudWrite(other, nil)
 	end
 	if callout.seconds then
 		-- Only cleared while the row still shows it: a readout or a newer
 		-- callout that replaced it is left alone.
 		Wait.time(function()
-			if ktHudShown(id) == text then ktHudHide(color, shared) end
+			if ktHudShown(id) == text and ktHudCurrent(id, message) then ktHudHide(color, shared) end
 		end, callout.seconds)
 	end
 end

@@ -1538,6 +1538,167 @@ assert(has(hud.ktmove_txt_Red or "", "no climbing on a Dash"), tag .. " events p
 ''')
 
 
+def test_move_node_rechecks_a_distant_spawn_that_slides_into_the_path():
+    check_move_events(r'''
+local at = {x = 0, y = 1, z = 5.1}
+aim("move", at)
+-- Stronghold with a clear doorway under a lintel. No hit at foot level.
+local hold = box("Stronghold", 17, 23, 1.3, 1.7, 4, 3.7)
+local x, bounds = 20, hold.getBounds
+hold.getPosition = function() return {x = x, y = 1, z = 1.5} end
+hold.getBounds = function() local b = bounds(); b.center.x = x; return b end
+hold.getCustomObject = function()
+    return {mesh = "https://example.test/AD671DAAEC50D82C1A73515931A59AADFE3AB5A2/"}
+end
+hold.positionToWorld = function(p) return {x = x + (p[1] + .9) * 2, y = 1, z = 1.5} end
+onObjectSpawn(hold)
+x, boxes[1].x0, boxes[1].x1 = 0, -3, 3  -- no drop event
+key(9)
+assert(not placed and vars.KT_SHARED_MOVE_ACTIVE_Red == "host:rider", "missing access cost")
+local text = aim(nil, at)
+assert(has(text, '6.1" / 6"') and has(text, "access") and has(text, "too far"), text)
+''')
+
+
+def test_move_node_rechecks_remote_ladder_and_silent_equipment_change():
+    check_move_events(r'''
+local at = {x = 0, y = 5, z = 4.5}
+box("Ruin", -3, 3, 3, 10, 5)
+assert(has(aim("move", at), "too far"))
+local item = box("Equipment", 19.7, 20.3, 2.8, 3, 5)
+local hint, x, bounds = "Ladder", 20, item.getBounds
+item.getDescription = function() return hint end
+item.getPosition = function() return {x = x, y = 1, z = 2.9} end
+item.getBounds = function() local b = bounds(); b.center.x = x; return b end
+onObjectSpawn(item)
+x, boxes[2].x0, boxes[2].x1 = 0, -.3, .3
+key(9)
+assert(placed and placed[3] == 4.5, "ladder missing after scripted move")
+placed = nil
+assert(has(aim("move", at), "ladder"))
+hint = ""
+key(9)
+assert(not placed and vars.KT_SHARED_MOVE_ACTIVE_Red == "host:rider", "obsolete ladder discount")
+assert(has(aim(nil, at), "too far"))
+''')
+
+
+def test_move_node_tracks_a_held_piece_across_state_changes():
+    check_move_events(r'''
+local item = box("Crate", 19, 20, 1.6, 2, 3)
+local x, bounds = 19.5, item.getBounds
+item.getBounds = function() local b = bounds(); b.center.x = x; return b end
+item.getPosition = function() return {x = x, y = 1, z = 1.8} end
+aim("dash", {x = 0, y = 1, z = 2.8})
+item.held_by_color = "Blue"
+onObjectPickUp("Blue", item)
+local old = item.getGUID()
+item.getGUID = function() return "new" end
+onObjectStateChange(item, old)
+x, boxes[1].x0, boxes[1].x1 = 0, -.5, .5
+local hovering = aim(nil, {x = 0, y = 1, z = 3})
+assert(has(hovering, "no climbing on a Dash"), hovering)
+key(9)
+assert(not placed, "confirmed through held terrain")
+item.held_by_color = nil
+x, boxes[1].x0, boxes[1].x1 = 19.5, 19, 20
+onObjectDrop("Blue", item)
+local clear = aim(nil, {x = 0, y = 1, z = 3})
+assert(not has(clear, "no climbing"), clear)
+''')
+
+
+def test_move_node_reclassifies_a_tile_and_an_incoming_ladder():
+    check_move_events(r'''
+local at = {x = 0, y = 5, z = 4.5}
+box("Ruin", -3, 3, 3, 10, 5)
+local item = box("Equipment", -.3, .3, 2.8, 3, 5)
+local hint, x, bounds = "", 0, item.getBounds
+item.type, item.getDescription = "Tile", function() return hint end
+item.getBounds = function() local b = bounds(); b.center.x = x; return b end
+item.getPosition = function() return {x = x, y = 1, z = 2.9} end
+assert(has(aim("move", at), "too far"))
+hint = "Ladder"
+key(9)
+assert(placed, "new ladder on a nearby tile")
+placed, x, boxes[2].x0, boxes[2].x1 = nil, 20, 19.7, 20.3
+assert(has(aim("move", at), "too far"))
+hint, x, boxes[2].x0, boxes[2].x1 = "", 0, -.3, .3
+key(9)
+assert(not placed, "a former ladder moved into reach with an obsolete discount")
+''')
+
+
+def test_move_node_limits_background_bounds_checks_for_mass_spawns():
+    check_move_events(r'''
+aim("move", {x = 0, y = 1, z = 3})
+local count = 0
+for i = 1, 100 do
+    local item = box("Crate" .. i, 50 + i, 51 + i, -1, 1, 3)
+    local bounds = item.getBounds
+    item.getBounds = function() count = count + 1; return bounds() end
+    onObjectSpawn(item)
+end
+for _ = 1, 60 do
+    local before = count
+    waits[#waits]()
+    assert(count - before <= 4, "mass spawn polled on one frame")
+end
+''')
+
+
+def test_move_node_tracks_hatchways_by_description_and_retires_destroyed_tiles():
+    check_move_events(r'''
+local desc = "Wall terrain. The access point and hatch are Heavy and Wall terrain."
+local door = box("(A3) Long Wall With Hatchway", -3, 3, 1.5, 1.7, 4)
+door.getDescription = function() return desc end
+door.getLuaScript = function() return '__bundle_register("base-board/hatchway" function refreshVectors()' end
+door.getVectorLines = function()
+    return {{points = {{x = -2, z = 1.5}, {x = 2, z = 1.5}, {x = 2, z = 1.7}, {x = -2, z = 1.7}}}}
+end
+door.positionToWorld = function(p) return p end
+door.getBoundsNormalized = door.getBounds
+local at = {x = 0, y = 1, z = 3.5}
+assert(has(aim("move", at), "blocked by a wall"))
+desc = "Wall terrain. Its access point is [b]Accessible[/b] and Insignificant terrain."
+key(9)
+assert(placed and placed[3] == 3.5, "scripted opening without a name change")
+placed, boxes = nil, {}
+local old = box("Closed door", -3, 3, 1.5, 1.7, 4)
+old.type, old.getBoundsNormalized = "Tile", old.getBounds
+local cast = Physics.cast
+Physics.cast = function(args)
+    local hits = cast(args)
+    for _, hit in ipairs(hits) do
+        if hit.hit_object == old then hit.hit_object = setmetatable({}, {__index = old}) end
+    end
+    return hits
+end
+assert(has(aim("move", at), "blocked by a wall"))
+key(9)
+assert(not placed, "a different reference to the same tile bypassed a wall")
+Physics.cast = cast
+local guid = old.getGUID()
+table.remove(boxes)
+onObjectDestroy(old)
+old.getName = function() error("destroyed tile") end
+door.type = "Tile"
+door.getName = function() return "Open door" end
+boxes[1] = {o = door, x0 = -3, x1 = 3, z0 = 1.5, z1 = 1.7, y0 = 1, y1 = 4}
+onObjectSpawn(door)
+onObjectStateChange(door, guid)
+pointer = {x = 0, y = 1, z = 5.1}
+key(9)
+assert(not placed and vars.KT_SHARED_MOVE_ACTIVE_Red == "host:rider", "tile access cost missing")
+assert(has(aim(nil, pointer), '6.1" / 6"'))
+table.remove(boxes)
+onObjectDestroy(door)
+door.getName = function() error("destroyed tile") end
+key(9)
+assert(placed, "path should be clear")
+''')
+
+
 def test_move_node_distant_events_do_not_force_a_scene_scan_on_click():
     check_move_events(r'''
 aim("move", {x = 0, y = 1, z = 3})
@@ -1667,6 +1828,87 @@ ladder.type = kind
 onObjectSpawn(ladder)
 key(9)
 assert(placed and math.abs(placed[3] - 4.5) < 1e-6, "new " .. kind .. " ladder missing at confirmation")
+''')
+
+
+@pytest.mark.parametrize("tag", ["KT24Token", "KTUITokenSimple"])
+def test_move_node_ignores_tokens_under_the_target_and_base_rim(tag):
+    check_move_events(f'local tag = "{tag}"\n' + r'''
+states.rider.base = {x = 32, z = 32}
+local function token(x, top)
+    local obj = box("Marker", x - 0.1, x + 0.1, 2.4, 2.6, top)
+    obj.hasTag = function(t) return t == tag end
+    obj.getTags = function() return {tag} end
+end
+token(0, 2.2)   -- a marker at the pointer height
+token(0.57, 1.35) -- under the base rim, inside the final placement scan
+local text = aim("dash", {x = 0, y = 2.2, z = 2.5})
+assert(not has(text, "no climbing"), text)
+key(9)
+assert(placed and math.abs(placed[2] - 1.1) < 1e-6, "a token lifted the model")
+''')
+
+
+def test_move_node_ignores_a_thin_marker_on_an_insignificant_landing():
+    check_move_events(r'''
+states.rider.base = {x = 32, z = 32}
+box("Insignificant platform", -4, 4, 1.8, 6, 3)
+local at = {x = 0, y = 3, z = 2.95}
+assert(not has(aim("dash", at), "no climbing"))
+local token = box("Marker", -.3, .3, 2.8, 3.2, 3.1, 3)
+token.getTags = function() return {"KTUITokenSimple"} end
+onObjectSpawn(token)
+key(9)
+assert(placed and math.abs(placed[2] - 3.1) < 1e-6, "marker masked the landing surface")
+''')
+
+
+def test_move_node_omits_temporary_tokens_from_the_shared_edge_trace():
+    check_move_events(r'''
+local platform = box("Platform", -2, 2, 4, 8, 5, 4.7)
+box("Trim", -1, 1, 0, 0.5, 1.1)
+local token = box("Token", -0.5, 0.5, 1.5, 2.5, 2, 1.9)
+token.type = "Custom_Token"
+token.hasTag = function(t) return t == "KTUITokenSimple" end
+token.getTags = function() return {"KTUITokenSimple"} end
+local function trace()
+    for i = 1, 900 do
+        waits[#waits]()
+        if vars.KT_MOVE_EDGES_SIG then return vars.KT_MOVE_EDGES end
+    end
+    error("edge trace did not finish")
+end
+aim("move", {x = 0, y = 1, z = 0})
+local cached = trace()
+table.remove(boxes)
+onObjectDestroy(token)
+assert(vars.KT_MOVE_EDGES_SIG, "marker removal restarted the trace")
+onObjectDrop("Blue", platform) -- force a fresh trace without the marker
+assert(cached ~= "" and cached == trace(), "temporary marker left a phantom edge")
+''')
+
+
+def test_move_node_tracks_enemy_changes_without_rescanning_terrain():
+    check_move_events(r'''
+local at = {x = 0, y = 1, z = 2.9}
+local warning = "blocked by control range"
+assert(not has(aim("dash", at), warning))
+local getAll, scans = getAllObjects, 0
+getAllObjects = function() scans = scans + 1; return getAll() end
+mini("foe", 0, 3.8)
+local foe = minis[1]
+onObjectSpawn(foe)
+assert(has(aim(nil, at), warning), "new enemy under a stationary pointer")
+local x = 10
+foe.getPosition = function() return {x = x, y = 1, z = 3.8} end
+assert(not has(aim(nil, at), warning), "enemy moved by a script")
+x = 0
+onObjectDrop("Blue", foe)
+assert(has(aim(nil, at), warning), "enemy dropped back into range")
+table.remove(minis)
+onObjectDestroy(foe)
+assert(not has(aim(nil, at), warning), "deleted enemy still in range")
+assert(scans == 0, "miniatures forced a full terrain scan")
 ''')
 
 
@@ -1949,6 +2191,7 @@ rider.getPosition = function() return {x = 0, y = 3, z = 0} end
 for _, o in ipairs({box("A", -7, 7, -13, 0.67, 3), box("B", -7, 7, 2.24, 15, 3)}) do
     o.type = "KIND"
     o.getBoundsNormalized = o.getBounds
+    o.getCustomObject = function() return {image = "floor.png", type = o.type == "Tile" and 0 or nil} end
 end
 local at = {x = 0, y = 3, z = 2.95}
 local before = aim("move", at)
@@ -1967,12 +2210,62 @@ realPrint("gap cost ok")
     run_lua(script, "gap cost ok")
 
 
-@pytest.mark.parametrize("kind", ["Board", "Tile"])
-def test_move_node_keeps_the_inside_of_a_flat_board_fast(kind):
+@pytest.mark.parametrize("kind,custom", [
+    ("Tile", '{type = 2, image = "disc.png"}'),
+    ("Board", '{type = 4, mesh = "disc.obj", collider = "disc.obj"}'),
+    ("Board", "nil"),
+])
+def test_move_node_finds_a_gap_inside_overlapping_floor_bounds(kind, custom):
+    script = sprint_terrain_script(r'''
+onLoad()
+-- A diagonal leg between disjoint discs, inside both bounding rectangles.
+states.rider.base = {x = 32, z = 32}
+local radius, gap, length = 7, 1.57, 2.95
+local offset, p = (radius + gap / 2) / math.sqrt(2), (length / 2) / math.sqrt(2)
+local centres = {}
+for _, c in ipairs({-offset, offset}) do
+    local o = box("Disc", c - radius, c + radius, c - radius, c + radius, 3)
+    o.type, o.getBoundsNormalized = "KIND", o.getBounds
+    o.getCustomObject = function() return CUSTOM end
+    centres[o] = c
+end
+local cast = Physics.cast
+Physics.cast = function(args)
+    local hits = cast(args)
+    for i = #hits, 1, -1 do
+        local c, q = centres[hits[i].hit_object], hits[i].point
+        if c and (q.x - c)^2 + (q.z - c)^2 > radius^2 then table.remove(hits, i) end
+    end
+    return hits
+end
+rider.getPosition = function() return {x = -p, y = 3, z = -p} end
+local at = {x = p, y = 3, z = p}
+local before = aim("move", at)
+click()
+local after = aim(nil, at)
+assert(has(before, '5.0" / 6"') and has(after, '5.0" / 6"'), before .. " -> " .. after)
+key(0)
+local dash = aim("dash", at)
+assert(has(dash, "no climbing on a Dash"), dash)
+key(9)
+assert(not placed and vars.KT_SHARED_MOVE_ACTIVE_Red == "host:rider", "Dash climbed out of gap")
+assert(#errors == 0, table.concat(errors, "; "))
+realPrint("round floor ok")
+'''.replace("KIND", kind).replace("CUSTOM", custom))
+    run_lua(script, "round floor ok")
+
+
+@pytest.mark.parametrize("kind,custom", [
+    ("Board", '{image = "board.png"}'),
+    ("Board", '{type = 4, mesh = "mat.obj", collider = ""}'),
+    ("Tile", '{type = 0, image = "tile.png"}'),
+])
+def test_move_node_keeps_the_inside_of_a_flat_board_fast(kind, custom):
     script = sprint_terrain_script(r'''
 onLoad()
 local floor = box("Killzone", -12, 12, -6, 6, 3)
 floor.type, floor.getBoundsNormalized = "KIND", floor.getBounds
+floor.getCustomObject = function() return CUSTOM end
 floor.getRotation = function() return {x = -1.6e-6, y = 0, z = 5.1e-7} end
 rider.getPosition = function() return {x = 0, y = 3, z = 0} end
 local cast, probes = Physics.cast, 0
@@ -1986,7 +2279,7 @@ aim(nil, {x = 0, y = 3, z = 6})  -- Reaching the edge doesn't cross it.
 assert(probes == 0, "unnecessary path probes on a flat board: " .. probes)
 assert(#errors == 0, table.concat(errors, "; "))
 realPrint("flat board ok")
-'''.replace("KIND", kind))
+'''.replace("KIND", kind).replace("CUSTOM", custom))
     run_lua(script, "flat board ok")
 
 
@@ -2256,6 +2549,138 @@ assert(#errors == 0, table.concat(errors, "; "))
 realPrint("hud recovered")
 ''')
     run_lua(script, "hud recovered")
+
+
+@pytest.mark.parametrize("spent", [False, True])
+def test_move_hud_recovers_after_a_hint_without_a_new_route(spent):
+    hud = (CONFIG / "defaults" / "tts-script" / "kt-hud.lua").read_text(encoding="utf-8")
+    script = sprint_terrain_script("local hudSource = " + lua_long(hud) + "\nlocal spent = " + str(spent).lower() + r'''
+onLoad()
+local other = setmetatable({}, {__index = _G})
+assert(load(hudSource, "hud", "t", other))()
+local function frames(n)
+    for i = 1, n do
+        if spent then pointer = {x = math.sin(i), y = 1, z = math.cos(i)} end
+        waits[#waits]()
+    end
+end
+aim(spent and "dash" or "move", {x = 0, y = 1, z = 3})
+if spent then click() end
+frames(300)
+local first, lines = hud.ktmove_txt_Red, drawn
+assert(has(first, spent and '3.0" / 3"' or '3.0" / 6"'), first)
+local expire
+Wait.time = function(fn) expire = fn end
+other.ktHud("Red", {type = "Attack", text = "Select a weapon", seconds = 6})
+frames(360)
+assert(hud.ktmove_txt_Red == " " and has(hud.kttip_txt_Red, "Select a weapon"), "hint interrupted")
+expire()
+frames(20)
+assert(hud.ktmove_txt_Red == first, "distance missing after hint expired")
+local reads, writes, get = 0, 0, Global.getVar
+Global.getVar = function(k)
+    if k == "KTHUD_ktmove_txt_Red" then reads = reads + 1 end
+    return get(k)
+end
+Global.UI.setValue = function() writes = writes + 1 end
+frames(60)
+assert(reads > 0 and reads <= 5, "unexpected idle checks: " .. reads)
+assert(writes == 0, "unnecessary HUD write")
+assert(drawn == lines, "restoring the distance rebuilt the route")
+assert(#errors == 0, table.concat(errors, "; "))
+realPrint("idle HUD ok")
+''')
+    run_lua(script, "idle HUD ok")
+
+
+def test_move_hud_rechecks_the_visible_rows_at_the_same_distance():
+    script = sprint_terrain_script(r'''
+onLoad()
+local values, attrs, writes = {}, {}, 0
+local ui = Global.UI
+ui.setValue = function(k, v) values[k] = v; writes = writes + 1 end
+ui.getValue = function(k) return values[k] end
+ui.setAttribute = function(k, a, v) attrs[k .. a] = v; writes = writes + 1 end
+ui.getAttribute = function(k, a) return attrs[k .. a] end
+local id = "ktmove_txt_Red_"
+aim("move", {x = 0, y = 1, z = 3})
+-- A Global UI snapshot from a previous action does not change KTHUD_.
+values[id .. "1"], values[id .. "2"] = "Dash", '3.0" / 3"'
+attrs[id .. "3active"], values[id .. "3"] = "true", "- no climbing on a Dash"
+aim(nil, {x = 3, y = 1, z = 0})
+assert(values[id .. "1"] == "Reposition" and values[id .. "2"] == '3.0" / 6"', "stale distance")
+assert(attrs[id .. "3active"] == "false", "stale warning")
+values[id .. "2"] = '2.0" / 6"'
+for _ = 1, 25 do waits[#waits]() end
+assert(values[id .. "2"] == '3.0" / 6"', "idle HUD still showed the wrong distance")
+writes = 0
+aim(nil, {x = 0, y = 1, z = -3})
+assert(writes == 0 and #errors == 0, "unchanged HUD should not be written")
+realPrint("visible HUD ok")
+''')
+    run_lua(script, "visible HUD ok")
+
+
+def test_hud_rebuilds_a_removed_panel_after_an_unsuccessful_write():
+    hud = (CONFIG / "defaults" / "tts-script" / "kt-hud.lua").read_text(encoding="utf-8")
+    run_lua(hud + r'''
+local vars, values, callbacks = {}, {}, {}
+local xml, ready, rebuilds = "ktmove_hud_v5 ktmove_hud_v4 ktmove_hud_v3", true, 0
+Player = {Red = {}}
+Wait = {frames = function(fn) callbacks[#callbacks + 1] = fn end}
+Global = {getVar = function(k) return vars[k] end, setVar = function(k, v) vars[k] = v end,
+    UI = {getXml = function() return xml end, setXml = function(s) xml = s; rebuilds = rebuilds + 1 end,
+        setAttribute = function() assert(ready, "missing Text element") end,
+        setValue = function(k, v) values[k] = v end}}
+local function display(value) ktHud("Red", {type = "Dash", text = value, shared = true}) end
+display("1")
+-- Another script replaces Global XML. TTS rejects writes until the new
+-- XML has loaded, and the distance changes again in the meantime.
+xml, ready, values = '<Panel id="other"></Panel>', false, {}
+display("2")
+display("3")
+ktHudRefresh("Red")
+assert(rebuilds == 1 and xml:find('id="other"', 1, true) and xml:find('id="ktmove_hud"', 1, true))
+ready = true
+for _, fn in ipairs(callbacks) do fn() end
+assert(values.ktmove_txt_Red_2 == "3", "latest distance never reached the rebuilt panel")
+callbacks, xml, ready = {}, "", false
+display("4")
+ktHudHide("Red", true)
+ready, values = true, {}
+for _, fn in ipairs(callbacks) do fn() end
+assert(not values.ktmove_txt_Red_1, "cancelled action reappeared after the XML loaded")
+print("HUD panel repaired")
+''', "HUD panel repaired")
+
+
+def test_hud_timer_cannot_expire_an_identical_newer_message():
+    hud = (CONFIG / "defaults" / "tts-script" / "kt-hud.lua").read_text(encoding="utf-8")
+    run_lua("local source = " + lua_long(hud) + r'''
+local vars, timers = {}, {}
+Global = {getVar = function(k) return vars[k] end, setVar = function(k, v) vars[k] = v end,
+    UI = {getXml = function() return "ktmove_hud_v5 ktmove_hud_v4 ktmove_hud_v3 kttip_hud_v4 kttip_hud_v3" end,
+        setAttribute = function() end, setValue = function() end}}
+Wait = {time = function(fn) timers[#timers + 1] = fn end}
+Player = {Red = {}}
+local a, b = setmetatable({}, {__index = _G}), setmetatable({}, {__index = _G})
+for _, env in ipairs({a, b}) do assert(load(source, "hud", "t", env))() end
+local tip = {type = "Attack", text = "Select a weapon", seconds = 6}
+a.ktHud("Red", tip)
+a.ktHud("Red", tip)
+timers[1]()
+assert(vars.KTHUD_kttip_txt_Red ~= "", "same script lost a repeated hint")
+b.ktHud("Red", tip)
+timers[2]()
+assert(vars.KTHUD_kttip_txt_Red ~= "", "another script lost its hint")
+timers[3]()
+assert(vars.KTHUD_kttip_txt_Red == "", "latest hint did not expire")
+a.ktHud("Red", {type = "Dash", text = "3", shared = true, seconds = 2})
+a.ktHud("Red", {type = "Dash", text = "3", shared = true})
+timers[4]()
+assert(vars.KTHUD_ktmove_txt_Red ~= "", "old timer hid a persistent readout")
+print("HUD timers ok")
+''', "HUD timers ok")
 
 
 def test_hud_keeps_rich_text_out_of_the_global_ui():

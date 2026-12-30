@@ -42,21 +42,30 @@ for _, names in ipairs({ OPENING_NAMES, WALL_NAMES }) do
 end
 local PATH_IGNORE_TYPES = { Scripting = true, Surface = true, Hand = true, Card = true, Deck = true,
                             Dice = true, Tile = true }
-local PATH_IGNORE_TAGS  = { "KTUIMini", "KTUI_ToolActive", "KT24Token", "KT_Objective", "KTMoveCatcher", "KTSprintCatcher", "KTSharedMoveCatcher" }
+local PATH_IGNORE_TAGS  = { "KTUIMini", "KTUI_ToolActive", "KT_Objective", "KTMoveCatcher", "KTSprintCatcher", "KTSharedMoveCatcher" }
 local PATH_BOARD_MIN_SIDE = 12  -- Board-type objects this wide are mats/boards, not terrain
 local CLIMB_IGNORE_IN = 0.25    -- rises under this are no climb (and no door crossing)
 
 -- Events and ray hits must agree on which pieces are tokens.
+local function hasTokenTag(obj)
+	if obj.hasTag and obj.hasTag("KT24Token") then return true end
+	for _, tag in ipairs(obj.getTags and obj.getTags() or {}) do
+		if tag == "KT24Token" or tostring(tag):find("KTUIToken", 1, true) == 1 then return true end
+	end
+	return false
+end
+
+local function ignoreSurfaceObject(obj)
+	return obj and ((obj.hasTag and obj.hasTag("KTUIMini")) or hasTokenTag(obj))
+end
+
 local function hasIgnoredPathTag(obj)
 	if obj.hasTag then
 		for _, tag in ipairs(PATH_IGNORE_TAGS) do
 			if obj.hasTag(tag) then return true end
 		end
 	end
-	for _, tag in ipairs(obj.getTags and obj.getTags() or {}) do
-		if tostring(tag):find("KTUIToken", 1, true) == 1 then return true end
-	end
-	return false
+	return hasTokenTag(obj)
 end
 
 local function isBoardSize(obj)
@@ -73,7 +82,7 @@ end
 
 local function newTerrain(ignore, cast, objects)
 cast, objects = cast or Physics.cast, objects or getAllObjects
-local T = { PATH_LIFTS_IN = PATH_LIFTS_IN }
+local T = { PATH_LIFTS_IN = PATH_LIFTS_IN, accessTiles = {} }
 
 -- A fresh lookup table for the object properties used in one calculation.
 local function oncePerLeg(fn)
@@ -89,22 +98,26 @@ local function oncePerLeg(fn)
 end
 
 local function toUnits(inches) return inches end
+-- Cast results and object scans can expose different Lua references.
+local objectGUID = oncePerLeg(function(obj)
+	local ok, guid = pcall(function() return obj.getGUID() end)
+	return ok and guid or nil
+end)
+local function guidKey(obj)
+	return objectGUID(obj) or tostring(obj)
+end
+
 -- ------------------------------------------------------ terrain on the path --
 -- Whether a ray hit is terrain the base runs into (not an operative, token,
 -- objective, mat/board, table, our own model or catcher helper).
 local function isPathTerrain(obj)
 	if obj == nil or ignore(obj) then return false end
-	if PATH_IGNORE_TYPES[obj.type] then return false end
+	if PATH_IGNORE_TYPES[obj.type] and not (obj.type == "Tile" and next(T.accessTiles)
+		and T.accessTiles[guidKey(obj)]) then return false end
 	if obj.type == "Board" and isBoardSize(obj) then return false end
 	return not hasIgnoredPathTag(obj)
 end
 isPathTerrain = oncePerLeg(isPathTerrain)
-
--- Many height probes hit the same terrain and board in one leg.
-local objectGUID = oncePerLeg(function(obj)
-	local ok, guid = pcall(function() return obj.getGUID() end)
-	return ok and guid or nil
-end)
 
 -- Whether two hit objects are the same piece (by reference or GUID: separate
 -- Physics.cast calls may hand back different references to one object).
@@ -172,7 +185,11 @@ function ktOpenAccessPoint(obj, names)
 	for _, prefix in ipairs(names) do
 		if name:sub(1, #prefix) == prefix then return true end
 	end
-	return ktPlainText(obj.getDescription()):find("access point is accessible", 1, true) ~= nil
+	local desc = obj.getDescription and ktPlainText(obj.getDescription()) or ""
+	-- Some maps keep the same wall name in both states. Remember the
+	-- closed wall too, but only grant access when the description says so.
+	if names == ACCESS_NAMES and desc:find("access point", 1, true) then return true end
+	return desc:find("access point is accessible", 1, true) ~= nil
 end
 
 local function nameStarts(obj, list)
@@ -236,17 +253,15 @@ end
 -- { [guid] = geometry }; openingKeys[guid] marks ray hits to leave to them.
 local openings, openingKeys = {}, {}
 T.openings, T.openingKeys = openings, openingKeys
-local function guidKey(obj)
-	return objectGUID(obj) or tostring(obj)
-end
 
 local function scanOpenings(candidates)
-	T.openingSources = {}
+	T.openingSources, T.accessTiles = {}, {}
 	for k in pairs(openings) do openings[k] = nil end
 	for k in pairs(openingKeys) do openingKeys[k] = nil end
 	for _, obj in ipairs(candidates or objects() or {}) do
 		if candidates or ktOpenAccessPoint(obj, ACCESS_NAMES) then
 			T.openingSources[#T.openingSources + 1] = obj
+			if obj.type == "Tile" then T.accessTiles[guidKey(obj)] = true end
 			local g = openingGeometry(obj)
 			if g then
 				openings[guidKey(obj)] = g
@@ -611,7 +626,7 @@ local function moveObjects() return sceneObjects or getAllObjects() end
 
 -- Only the live preview may yield. Keep the same rays and sample spacing as a
 -- click, but spread them across frames. Cap rays too on coarse clocks.
-local Preview = { slice = 0.003, maxRays = 20, nextPoll = 0, nextDraw = 0, held = {} }
+local Preview = { slice = 0.003, maxRays = 20, nextPoll = 0, nextDraw = 0, held = {}, changed = {} }
 local function checkpoint()
 	if Preview.running and os.clock() >= Preview.deadline then coroutine.yield() end
 end
@@ -989,7 +1004,8 @@ local function surfaceY(x, z, fallbackY, aimY)
 	})
 	local best = nil
 	for _, h in ipairs(hits or {}) do
-		if h.hit_object ~= self and h.hit_object ~= bridge.host and h.hit_object ~= catcherHelper and h.point then
+		if h.hit_object ~= self and h.hit_object ~= bridge.host and h.hit_object ~= catcherHelper and h.point
+			and not ignoreSurfaceObject(h.hit_object) then
 			if aimY == nil then
 				if best == nil or h.point.y > best then best = h.point.y end
 			elseif best == nil or math.abs(h.point.y - aimY) < math.abs(best - aimY) then
@@ -1102,7 +1118,7 @@ local Rules = (function()
 		local best, under = nil, nil
 		for _, h in ipairs(hits or {}) do
 			if h.point and h.hit_object ~= self and h.hit_object ~= bridge.host and h.hit_object ~= catcherHelper
-				and (best == nil or h.point.y > best) then
+				and (best == nil or h.point.y > best) and not ignoreSurfaceObject(h.hit_object) then
 				best, under = h.point.y, h.hit_object
 			end
 		end
@@ -1139,6 +1155,30 @@ local Rules = (function()
 		local lim = toUnits(maxInches() + 2) + math.max(halfLong(), halfWide())
 		return overlaps(R.known[oldGuid or guidKey(ob)], startPos, lim) or overlaps(footprint(ob), startPos, lim)
 	end
+	-- Recheck the role of local terrain on confirmation. Equipment can be
+	-- renamed without a pickup, drop or state change.
+	function R.ladderChanged()
+		local lim = toUnits(maxInches() + 2) + math.max(halfLong(), halfWide())
+		for _, r in pairs(R.known) do
+			-- A known ladder can move and change role in the same script.
+			local was = Ladders.cache[r.object] == true
+			if (was or overlaps(r, startPos, lim)) and was ~= isLadderObject(r.object) then return true end
+		end
+		return false
+	end
+	-- Bounds alone cannot distinguish a rectangular mat from a disc, a hex
+	-- tile or a board with a custom collider. Models without a collider mesh
+	-- use TTS's default box. Check this once per scan, never per pointer tick.
+	local function rectangularFloor(ob)
+		if not ob.getCustomObject then return ob.type == "Board" end
+		local ok, custom = pcall(ob.getCustomObject)
+		if not ok or type(custom) ~= "table" then return false end
+		if ob.type == "Tile" then return custom.type == 0 end
+		if custom.collider and custom.collider ~= "" then return false end
+		return (type(custom.image) == "string" and custom.image ~= "")
+			or (type(custom.mesh) == "string" and custom.mesh ~= "")
+	end
+
 	-- A floor section can hide a gap at its edge. A straight leg with both
 	-- ends inside the same flat rectangle cannot cross that section's edge.
 	-- Test in board coordinates so a rotated board's outer corners stay out.
@@ -1146,7 +1186,7 @@ local Rules = (function()
 		local rot = ob.getRotation and ob.getRotation()
 		-- TTS reports tiny nonzero angles even on locked, level mats.
 		local function tilted(deg) return math.abs((deg + 90) % 180 - 90) > 0.001 end
-		if not rot or tilted(rot.x) or tilted(rot.z) then return nil end
+		if not rot or tilted(rot.x) or tilted(rot.z) or not rectangularFloor(ob) then return nil end
 		local size = ob.getBoundsNormalized().size
 		local frame = { x = (r.x0 + r.x1) / 2, z = (r.z0 + r.z1) / 2, h = math.rad(rot.y) }
 		return function(p)
@@ -1160,12 +1200,26 @@ local Rules = (function()
 		for _, ob in ipairs(moveObjects() or {}) do
 			local terrain = isPathTerrain(ob)
 			local floor = (ob.type == "Board" or ob.type == "Tile") and isFloor(ob)
-			if terrain or floor or Ladders.isLadder(ob) then
+			local equipment = (ob.type == "Tile" or (ob.hasTag and ob.hasTag("KT_Objective")))
+				and not ignoreSurfaceObject(ob)
+			if terrain or floor or equipment or Ladders.isLadder(ob) then
 				local r = footprint(ob)
+				r.object = ob
 				R.known[guidKey(ob)] = r
 				if (terrain or floor) and overlaps(r, c, lim) then
 					if floor and not r.anywhere then r.inside = floorInterior(ob, r) end
 					R.near[#R.near + 1] = r
+				end
+			end
+		end
+		-- An access point can be on a piece excluded from ordinary ray
+		-- hits. Its destruction still needs to retire the cached reference.
+		for _, sources in ipairs({ T.openingSources, Doors.sources }) do
+			for _, ob in ipairs(sources) do
+				local k = guidKey(ob)
+				if not R.known[k] then
+					local r = footprint(ob)
+					r.object, R.known[k] = ob, r
 				end
 			end
 		end
@@ -1433,7 +1487,8 @@ end
 -- (first keyword after "Operative"), or of the same team owned by another player
 -- (script_state.owner, the Steam id -- mirror matches). NPOs (tag NPO, set by the
 -- UI Extender) are one team: an enemy of every other operative, not of each
--- other. Taken once at move start (they don't move then).
+-- other. Fall Back is decided at move start. Range warnings and rings follow
+-- changes to the other models while the move is in progress.
 local CONTROL_RANGE_IN = 1
 local ENEMY_SAMPLE_IN  = 0.25    -- path sampling step for the control-range check
 local ENEMY_VERTICAL_IN = 1      -- enemies further apart vertically than this don't count
@@ -1464,8 +1519,22 @@ local function scanEnemies(pc)
 	local mine, myData = ownerOf(self)
 	if mine == nil and not myNpo and pc and Player[pc] and Player[pc].steam_id then mine = tostring(Player[pc].steam_id) end
 	local myTeam = teamOf(myData)
-	for _, obj in ipairs(moveObjects() or {}) do
-		if obj ~= self and obj ~= bridge.host and obj.hasTag and obj.hasTag("KTUIMini") then
+	local function updatePose(e)
+		local p = e.obj.getPosition()
+		local h = e.heading
+		if not h or e.a ~= e.b then
+			local f = e.obj.getTransformForward and e.obj.getTransformForward() or { x = 0, z = 1 }
+			h = headingOf(f.x, f.z) + e.offset
+		end
+		if e.x == p.x and e.y == p.y and e.z == p.z and e.heading == h then return false end
+		e.x, e.y, e.z = p.x, p.y, p.z
+		if e.heading ~= h then
+			e.heading, e.fdir, e.sdir = h, dirFromHeading(h), dirFromHeading(h + 90)
+		end
+		return true
+	end
+	local function track(obj, key)
+		if obj ~= self and obj ~= bridge.host and obj.hasTag and obj.hasTag("KTUIMini") and obj.getPosition then
 			local owner, data = ownerOf(obj)
 			local team = teamOf(data)
 			local enemy
@@ -1482,16 +1551,46 @@ local function scanEnemies(pc)
 				if data and type(data.base) == "table" and tonumber(data.base.x) and tonumber(data.base.z) then
 					wide, long = tonumber(data.base.x), tonumber(data.base.z)
 				end
-				local p, f = obj.getPosition(), obj.getTransformForward()
-				local h = headingOf(f.x, f.z) + (data and tonumber(data.kt_front) or 0)
-				enemies[#enemies + 1] = {
-					x = p.x, y = p.y, z = p.z,
-					fdir = dirFromHeading(h), sdir = dirFromHeading(h + 90),
+				local e = {
+					obj = obj, key = key or guidKey(obj), offset = data and tonumber(data.kt_front) or 0,
 					-- semi-axes grown by the control range
 					a = toUnits(long * 0.5 * MM_TO_INCH + CONTROL_RANGE_IN),
 					b = toUnits(wide * 0.5 * MM_TO_INCH + CONTROL_RANGE_IN),
 				}
+				updatePose(e)
+				enemies[#enemies + 1] = e
+				return true
 			end
+		end
+	end
+	for _, obj in ipairs(moveObjects() or {}) do track(obj) end
+
+	-- Leave the terrain cache and any in-flight geometry work intact.
+	function Preview.enemiesChanged(obj, event, oldGuid, key)
+		local changed = false
+		for i = #enemies, 1, -1 do
+			local e = enemies[i]
+			if e.obj == obj or e.key == key or e.key == oldGuid then
+				table.remove(enemies, i)
+				changed = true
+			end
+		end
+		if event ~= "destroy" and track(obj, key) then changed = true end
+		if changed then lastSig, lastAreaKey = nil, nil end
+	end
+
+	-- Scripted moves need not send a drop event. Poll only the tracked enemy
+	-- transforms at a lower rate than the pointer, and always on a click.
+	local nextCheck = os.clock() + 0.15
+	function Preview.refreshEnemies(confirming)
+		if #enemies == 0 or not autoMode then return end
+		local now = os.clock()
+		if not confirming and now < nextCheck then return end
+		nextCheck = now + 0.15
+		for i = #enemies, 1, -1 do
+			local ok, changed = pcall(updatePose, enemies[i])
+			if not ok then table.remove(enemies, i) end
+			if not ok or changed then lastSig, lastAreaKey = nil, nil end
 		end
 	end
 end
@@ -1888,14 +1987,18 @@ local Levels = (function()
 
 	-- The outline needs only the heights. Include both terrain and the table /
 	-- boards. A Figurine only counts if it qualifies as terrain.
+	-- Check tags once per object per trace, not on every grid sample.
+	local excluded, traceVersion
 	local function surfaces(x, z, fromY)
+		if traceVersion ~= L.version then excluded, traceVersion = {}, L.version end
 		local hits = edgeProbe({ origin = { x = x, y = fromY, z = z }, direction = { 0, -1, 0 },
 			type = 1, max_distance = toUnits(60) })
 		local out = {}
 		for _, h in ipairs(hits or {}) do
 			local o = h.hit_object
 			if h.point and o ~= nil and o ~= self and o ~= bridge.host and o ~= catcherHelper then
-				if not (o.hasTag and o.hasTag("KTUIMini")) and (o.type ~= "Figurine" or isPathTerrain(o)) then
+				if excluded[o] == nil then excluded[o] = ignoreSurfaceObject(o) end
+				if not excluded[o] and (o.type ~= "Figurine" or isPathTerrain(o)) then
 					out[#out + 1] = h.point.y
 				end
 			end
@@ -2693,21 +2796,27 @@ end
 function Preview.terrainChanged(obj, event, oldGuid, ignored)
 	if phase ~= PHASE_MOVE or obj == self or obj == bridge.host or obj == catcherHelper then return end
 	local key = guidKey(obj)
+	Preview.enemiesChanged(obj, event, oldGuid, key)
 	local previous = oldGuid or key
+	local known = Rules.known[previous]
 	-- A held piece can change state or acquire an ignored tag before drop.
-	if ignored and not (Preview.held[previous] or Preview.held[key] or Rules.known[previous]) then return end
-	Preview.held[previous] = nil
-	Preview.held[key] = not ignored and event == "pickup" and obj or nil
+	if ignored and not (Preview.held[previous] or Preview.held[key] or known or Preview.changed[previous]) then return end
+	local held = event == "pickup" or (oldGuid and obj.held_by_color)
+	Preview.held[previous], Preview.changed[previous] = nil, nil
+	Preview.held[key] = not ignored and held and obj or nil
 	if Rules.affectsMove(obj, oldGuid) then
 		Preview.dirty = true
 	else
 		Preview.remote = true
+		if not ignored and event ~= "destroy" then Preview.changed[key] = obj end
 		-- A click won't rescan distant pieces. Retire obsolete references
 		-- before reprojecting the special geometry at confirmation.
-		if event == "destroy" or oldGuid then
+		if known and (event == "destroy" or oldGuid) then
+			Rules.known[previous] = nil
+			Ladders.cache[known.object] = nil
 			for _, sources in ipairs({ T.openingSources, Doors.sources, Ladders.sources, Ladders.features }) do
 				for i = #sources, 1, -1 do
-					if sources[i] == obj or (oldGuid and guidKey(sources[i]) == oldGuid) then table.remove(sources, i) end
+					if sources[i] == known.object then table.remove(sources, i) end
 				end
 			end
 		end
@@ -2718,11 +2827,37 @@ function Preview.terrainChanged(obj, event, oldGuid, ignored)
 	return true
 end
 
+-- A script may spawn pieces off the board and slide them into reach
+-- without a drop event. Limit background work even during a mass spawn.
+function Preview.approaching(confirming)
+	local changed = Preview.changed
+	if not next(changed) then return false end
+	if confirming then
+		for key, ob in pairs(changed) do
+			if Rules.affectsMove(ob, key) then return true end
+		end
+		return false
+	end
+	if os.clock() < (Preview.checkAt or 0) then return false end
+	local key, ob = Preview.cursor, nil
+	if key and not changed[key] then key = nil end
+	for _ = 1, 4 do
+		key, ob = next(changed, key)
+		if not key then Preview.checkAt = os.clock() + 0.15; break end
+		if Rules.affectsMove(ob, key) then return true end
+	end
+	Preview.cursor = key
+	return false
+end
+
 function Preview.applyChanges(confirming)
-	local dirty = Preview.dirty or (Preview.remote and adjustQueue ~= 0)
+	Preview.refreshEnemies(confirming)
+	local dirty = Preview.dirty or (Preview.remote and adjustQueue ~= 0) or Preview.approaching(confirming)
+	if not dirty and confirming and autoMode then dirty = Rules.ladderChanged() end
 	if dirty then
 		Preview.invalidate()
-		Preview.dirty, Preview.remote = false, false
+		Preview.dirty, Preview.remote, Preview.changed = false, false, {}
+		Preview.cursor, Preview.checkAt = nil, nil
 		sceneObjects = getAllObjects()
 		scanOpenings()
 		Doors.scan()
@@ -2788,7 +2923,15 @@ local function prepare(now)
 	local sig = string.format("%d_%d_%d_%d_%d_%s_%d_%d",
 		math.floor(px / g + 0.5), math.floor(py / g + 0.5), math.floor(pz / g + 0.5),
 		usedInches, modifier, tostring(autoMode), #committedLegs, Levels.version)
-	if sig == lastSig then return end
+	if sig == lastSig then
+		-- Hints expire even when the pointer (or the spent budget) keeps the
+		-- route frozen. Check just the HUD at most four times a second.
+		if bridge.hudBase and ktHudRefresh and now >= (Preview.nextHudCheck or 0) then
+			Preview.nextHudCheck = now + 0.25
+			ktHudRefresh(controlColor)
+		end
+		return
+	end
 	if now < Preview.nextDraw then
 		Preview.nextPoll = Preview.nextDraw
 		return
@@ -3262,7 +3405,7 @@ local function applyToModel()
 		for _, h in ipairs(hits or {}) do
 			local o = h.hit_object
 			if o ~= self and o ~= bridge.host and o ~= catcherHelper and h.point and h.point.y > best
-				and not (o and o.hasTag and o.hasTag("KTUIMini")) and not Ladders.isLadder(o) then
+				and not ignoreSurfaceObject(o) and not Ladders.isLadder(o) then
 				best = h.point.y
 			end
 		end
@@ -3409,6 +3552,8 @@ end
 -- A route may be several frames behind the cursor. Discard the unfinished
 -- preview and check the live target synchronously for both left-click and 9.
 function Preview.target(pc)
+	-- The interrupted preview's per-leg data is never valid for a click.
+	T.facts = nil
 	Preview.applyChanges(true)
 	local raw, target = prevRaw, prevEndPos
 	local pointer = Player[pc] and Player[pc].getPointerPosition()
@@ -3681,6 +3826,7 @@ function sharedTerrainChanged(obj, event, oldGuid)
  local ignored = (PATH_IGNORE_TYPES[obj.type] or hasIgnoredPathTag(obj))
   and not ((obj.type == "Tile" or obj.type == "Board") and isBoardSize(obj))
   and not isLadderObject(obj)
+  and not (obj.type == "Tile" and obj.getName and ktOpenAccessPoint(obj, ACCESS_NAMES))
  local changed = not ignored
  for _, rec in pairs(byColor) do
   if rec.session and rec.session.terrainChanged and rec.session.terrainChanged(obj, event, oldGuid, ignored) then
